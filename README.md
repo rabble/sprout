@@ -270,7 +270,8 @@ Copy `.env.example` to `.env` and adjust as needed. All defaults work out of the
 The `sprout-mcp` server exposes tools over stdio, organized into toolsets: `default` (25 tools
 active out of the box), `channel_admin`, `dms`, `canvas`, `workflow_admin`, `identity`, and
 `forums`. Set `SPROUT_TOOLSETS=all` to enable every tool. Agents discover available tools
-automatically via the MCP protocol — see [AGENTS.md](AGENTS.md) for integration details.
+automatically via the MCP protocol — see [ACP.md](ACP.md) for connecting agents and
+[AGENTS.md](AGENTS.md) for contributor details.
 
 ## Development
 
