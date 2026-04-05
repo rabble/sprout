@@ -21,6 +21,8 @@ pub mod network;
 pub mod pairing;
 /// Presence status types shared across crates.
 pub mod presence;
+/// NIP-01 relay-to-client message parsing.
+pub mod protocol;
 /// Schnorr signature and event ID verification.
 pub mod verification;
 
