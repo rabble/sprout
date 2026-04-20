@@ -10,14 +10,15 @@ members = [
     "crates/sprout-mcp",
     "crates/sprout-acp",
     "crates/sprout-proxy",
-    "crates/sprout-huddle",
     "crates/sprout-test-client",
     "crates/sprout-admin",
     "crates/sprout-workflow",
     "crates/sprout-media",
     "crates/sprout-cli",
+    "crates/sprout-pairing-cli",
     "crates/sprout-sdk",
     "crates/sprout-mobile",
+    "crates/sprout-persona",
 ]
 exclude = ["desktop/src-tauri"]
 resolver = "2"
@@ -56,7 +57,7 @@ serde       = { version = "1", features = ["derive"] }
 serde_json  = "1"
 serde_yaml  = "0.9"
 evalexpr    = "11"
-cron        = "0.12"
+cron        = "0.16"
 # Observability
 tracing             = "0.1"
 tracing-subscriber  = { version = "0.3", features = ["env-filter", "json"] }
@@ -72,15 +73,17 @@ uuid    = { version = "1", features = ["v4", "serde"] }
 chrono  = { version = "0.4", features = ["serde"] }
 
 # HTTP client (webhook delivery, Typesense indexing)
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+reqwest = { version = "0.13", features = ["json", "rustls"], default-features = false }
 
 # Cryptography
-sha2      = "0.10"
+sha2      = "0.11"
 hex       = "0.4"
-hmac      = "0.12"
+hmac      = "0.13"
 
 # Randomness
-rand = "0.8"
+rand = "0.10"
+subtle = "2.6"
+zeroize = "1.8"
 
 # Concurrent data structures
 dashmap = "6"
@@ -94,7 +97,7 @@ jsonwebtoken = "9"
 futures-util = "0.3"
 
 # WebSocket client (test client)
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 url = "2"
 
 # MCP SDK
@@ -110,7 +113,14 @@ sprout-search = { path = "crates/sprout-search" }
 sprout-audit = { path = "crates/sprout-audit" }
 sprout-mcp = { path = "crates/sprout-mcp" }
 sprout-proxy = { path = "crates/sprout-proxy" }
-sprout-huddle = { path = "crates/sprout-huddle" }
 sprout-workflow = { path = "crates/sprout-workflow" }
 sprout-media = { path = "crates/sprout-media" }
 sprout-sdk = { path = "crates/sprout-sdk" }
+
+# CI profile — release-grade codegen for the relay so e2e tests hit a
+# realistic binary, not an unoptimised debug build.  Inherits `release`
+# defaults (opt-level 3, no debug-assertions) but keeps incremental
+# compilation enabled and avoids LTO so the build stays fast.
+[profile.ci]
+inherits = "release"
+lto = false

@@ -103,6 +103,8 @@ type RawChannel = {
   participants: string[];
   participant_pubkeys: string[];
   is_member?: boolean;
+  ttl_seconds: number | null;
+  ttl_deadline: string | null;
 };
 
 type RawChannelDetail = RawChannel & {
@@ -169,8 +171,8 @@ type RawSearchHit = {
   content: string;
   kind: number;
   pubkey: string;
-  channel_id: string;
-  channel_name: string;
+  channel_id: string | null;
+  channel_name: string | null;
   created_at: number;
   score: number;
 };
@@ -238,6 +240,7 @@ export type RawManagedAgent = {
   parallelism: number;
   system_prompt: string | null;
   model: string | null;
+  mcp_toolsets: string | null;
   has_api_token: boolean;
   status: ManagedAgent["status"];
   pid: number | null;
@@ -353,6 +356,8 @@ function fromRawChannel(channel: RawChannel): Channel {
     participants: channel.participants,
     participantPubkeys: channel.participant_pubkeys,
     isMember: channel.is_member ?? true,
+    ttlSeconds: channel.ttl_seconds,
+    ttlDeadline: channel.ttl_deadline,
   };
 }
 
@@ -446,6 +451,10 @@ export async function getIdentity(): Promise<Identity> {
   };
 }
 
+export async function getNsec(): Promise<string> {
+  return invokeTauri<string>("get_nsec");
+}
+
 export async function getProfile(): Promise<Profile> {
   const profile = await invokeTauri<RawProfile>("get_profile");
   return fromRawProfile(profile);
@@ -520,6 +529,10 @@ export async function setPresence(
 
 export function getRelayWsUrl(): Promise<string> {
   return invokeTauri<string>("get_relay_ws_url");
+}
+
+export function getRelayHttpUrl(): Promise<string> {
+  return invokeTauri<string>("get_relay_http_url");
 }
 
 export async function getChannels(): Promise<Channel[]> {
@@ -604,6 +617,14 @@ export async function removeChannelMember(
   pubkey: string,
 ): Promise<void> {
   await invokeTauri("remove_channel_member", { channelId, pubkey });
+}
+
+export async function changeChannelMemberRole(
+  channelId: string,
+  pubkey: string,
+  role: string,
+): Promise<void> {
+  await invokeTauri("change_channel_member_role", { channelId, pubkey, role });
 }
 
 export async function joinChannel(channelId: string): Promise<void> {
@@ -715,6 +736,8 @@ export type BlobDescriptor = {
   dim?: string;
   blurhash?: string;
   thumb?: string;
+  duration?: number;
+  image?: string;
 };
 
 export async function uploadMedia(
@@ -821,6 +844,7 @@ export function fromRawManagedAgent(agent: RawManagedAgent): ManagedAgent {
     parallelism: agent.parallelism,
     systemPrompt: agent.system_prompt,
     model: agent.model,
+    mcpToolsets: agent.mcp_toolsets,
     hasApiToken: agent.has_api_token,
     status: agent.status,
     pid: agent.pid,
@@ -917,6 +941,7 @@ export async function createManagedAgent(input: CreateManagedAgentInput) {
         agentCommand: input.agentCommand,
         agentArgs: input.agentArgs,
         mcpCommand: input.mcpCommand,
+        mcpToolsets: input.mcpToolsets,
         turnTimeoutSeconds: input.turnTimeoutSeconds,
         idleTimeoutSeconds: input.idleTimeoutSeconds,
         maxTurnDurationSeconds: input.maxTurnDurationSeconds,
@@ -1033,13 +1058,22 @@ export async function getAgentModels(pubkey: string) {
   return invokeTauri<AgentModelsResponse>("get_agent_models", { pubkey });
 }
 
+type RawUpdateManagedAgentResponse = {
+  agent: RawManagedAgent;
+  profile_sync_error: string | null;
+};
+
 export async function updateManagedAgent(
   input: UpdateManagedAgentInput,
-): Promise<ManagedAgent> {
-  const response = await invokeTauri<RawManagedAgent>("update_managed_agent", {
-    input,
-  });
-  return fromRawManagedAgent(response);
+): Promise<{ agent: ManagedAgent; profileSyncError: string | null }> {
+  const response = await invokeTauri<RawUpdateManagedAgentResponse>(
+    "update_managed_agent",
+    { input },
+  );
+  return {
+    agent: fromRawManagedAgent(response.agent),
+    profileSyncError: response.profile_sync_error,
+  };
 }
 
 // ── Backend provider discovery ────────────────────────────────────────────────
@@ -1056,4 +1090,18 @@ export async function probeBackendProvider(
   return invokeTauri<BackendProviderProbeResult>("probe_backend_provider", {
     binaryPath,
   });
+}
+
+// ── NIP-AB device pairing ───────────────────────────────────────────────────
+
+export async function startPairing(): Promise<string> {
+  return invokeTauri<string>("start_pairing");
+}
+
+export async function confirmPairingSas(): Promise<void> {
+  await invokeTauri("confirm_pairing_sas");
+}
+
+export async function cancelPairing(): Promise<void> {
+  await invokeTauri("cancel_pairing");
 }

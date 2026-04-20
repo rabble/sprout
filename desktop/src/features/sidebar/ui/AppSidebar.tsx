@@ -1,15 +1,19 @@
-import { Bot, Home, Lock, PenSquare, Plus, Search, Zap } from "lucide-react";
+// biome-ignore format: keep compact to stay within file size limit
+import { Activity, Bot, Home, PenSquare, Plus, Search, Zap } from "lucide-react";
 import * as React from "react";
 
 import { useManagedAgentsQuery } from "@/features/agents/hooks";
+import { useDeferredLoad } from "@/shared/hooks/useDeferredStartup";
 import { getPresenceLabel } from "@/features/presence/lib/presence";
 import { PresenceDot } from "@/features/presence/ui/PresenceBadge";
 import { ProfileAvatar } from "@/features/profile/ui/ProfileAvatar";
+import { ProfilePopover } from "@/features/profile/ui/ProfilePopover";
 import { useDmSidebarMetadata } from "@/features/sidebar/useDmSidebarMetadata";
 import {
   ChannelMenuButton,
   SidebarSection,
 } from "@/features/sidebar/ui/SidebarSection";
+import { CreateChannelDialog } from "@/features/sidebar/ui/CreateChannelDialog";
 import { NewDirectMessageDialog } from "@/features/sidebar/ui/NewDirectMessageDialog";
 import type {
   Channel,
@@ -18,8 +22,6 @@ import type {
   Profile,
 } from "@/shared/api/types";
 import { Button } from "@/shared/ui/button";
-import { Checkbox } from "@/shared/ui/checkbox";
-import { Input } from "@/shared/ui/input";
 import {
   Sidebar,
   SidebarContent,
@@ -48,6 +50,8 @@ const SECTION_ICON_BUTTON_CLASS =
 // Types
 // ---------------------------------------------------------------------------
 
+type CreateChannelKind = "stream" | "forum";
+
 type AppSidebarProps = {
   channels: Channel[];
   currentPubkey?: string;
@@ -61,17 +65,19 @@ type AppSidebarProps = {
   selfPresenceStatus: PresenceStatus;
   errorMessage?: string;
   selectedChannelId: string | null;
-  selectedView: "home" | "channel" | "settings" | "agents" | "workflows";
+  selectedView: "home" | "channel" | "agents" | "workflows" | "pulse";
   unreadChannelIds: Set<string>;
   onCreateChannel: (input: {
     name: string;
     description?: string;
     visibility: ChannelVisibility;
+    ttlSeconds?: number;
   }) => Promise<void>;
   onCreateForum: (input: {
     name: string;
     description?: string;
     visibility: ChannelVisibility;
+    ttlSeconds?: number;
   }) => Promise<void>;
   onOpenBrowseChannels: () => void;
   onOpenBrowseForums: () => void;
@@ -79,133 +85,31 @@ type AppSidebarProps = {
   onHideDm: (channelId: string) => void;
   onOpenDm: (input: { pubkeys: string[] }) => Promise<void>;
   onSelectAgents: () => void;
+  onSelectPulse: () => void;
   onSelectWorkflows: () => void;
   onSelectHome: () => void;
   onSelectChannel: (channelId: string) => void;
   onSelectSettings: () => void;
+  onSetPresenceStatus?: (status: "online" | "away" | "offline") => void;
+  isPresencePending?: boolean;
 };
 
 // ---------------------------------------------------------------------------
-// useCreateForm — shared state + handler for channel/forum creation
-// ---------------------------------------------------------------------------
-
-function useCreateForm(
-  onCreate: (input: {
-    name: string;
-    description?: string;
-    visibility: ChannelVisibility;
-  }) => Promise<void>,
-  entityLabel: string,
-) {
-  const [isOpen, setIsOpen] = React.useState(false);
-  const [draftName, setDraftName] = React.useState("");
-  const [draftDescription, setDraftDescription] = React.useState("");
-  const [draftVisibility, setDraftVisibility] =
-    React.useState<ChannelVisibility>("open");
-  const [errorMessage, setErrorMessage] = React.useState<string | undefined>();
-  const inputRef = React.useRef<HTMLInputElement>(null);
-
-  React.useEffect(() => {
-    if (isOpen) {
-      inputRef.current?.focus();
-    }
-  }, [isOpen]);
-
-  function toggle() {
-    setErrorMessage(undefined);
-    setIsOpen((current) => !current);
-  }
-
-  function cancel() {
-    setErrorMessage(undefined);
-    setDraftName("");
-    setDraftDescription("");
-    setDraftVisibility("open");
-    setIsOpen(false);
-  }
-
-  function changeName(value: string) {
-    setErrorMessage(undefined);
-    setDraftName(value);
-  }
-
-  function changeDescription(value: string) {
-    setErrorMessage(undefined);
-    setDraftDescription(value);
-  }
-
-  function changeVisibility(value: ChannelVisibility) {
-    setErrorMessage(undefined);
-    setDraftVisibility(value);
-  }
-
-  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-
-    const name = draftName.trim();
-    const description = draftDescription.trim();
-    if (!name) {
-      return;
-    }
-
-    setErrorMessage(undefined);
-
-    try {
-      await onCreate({
-        name,
-        description: description || undefined,
-        visibility: draftVisibility,
-      });
-
-      setDraftName("");
-      setDraftDescription("");
-      setDraftVisibility("open");
-      setIsOpen(false);
-    } catch (error) {
-      setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : `Failed to create ${entityLabel}.`,
-      );
-    }
-  }
-
-  return {
-    isOpen,
-    draftName,
-    draftDescription,
-    draftVisibility,
-    errorMessage,
-    inputRef,
-    toggle,
-    cancel,
-    changeName,
-    changeDescription,
-    changeVisibility,
-    handleSubmit,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// SectionHeaderActions — search + create icon buttons for section headers
+// SectionHeaderActions — browse + create icon buttons for section headers
 // ---------------------------------------------------------------------------
 
 function SectionHeaderActions({
   browseAriaLabel,
   browseTestId,
   createAriaLabel,
-  closeAriaLabel,
-  isCreateOpen,
   onBrowse,
-  onToggleCreate,
+  onCreateClick,
 }: {
   browseAriaLabel: string;
   browseTestId?: string;
   createAriaLabel: string;
-  closeAriaLabel: string;
-  isCreateOpen: boolean;
   onBrowse: () => void;
-  onToggleCreate: () => void;
+  onCreateClick: () => void;
 }) {
   return (
     <div className="absolute right-1 top-3 flex items-center gap-0.5">
@@ -219,109 +123,49 @@ function SectionHeaderActions({
         <Search className="h-3.5 w-3.5" />
       </button>
       <button
-        aria-expanded={isCreateOpen}
-        aria-label={isCreateOpen ? closeAriaLabel : createAriaLabel}
+        aria-label={createAriaLabel}
         className={SECTION_ICON_BUTTON_CLASS}
-        onClick={onToggleCreate}
+        onClick={onCreateClick}
         type="button"
       >
-        <Plus
-          className={
-            isCreateOpen
-              ? "h-4 w-4 rotate-45 transition-transform"
-              : "h-4 w-4 transition-transform"
-          }
-        />
+        <Plus className="h-4 w-4" />
       </button>
     </div>
   );
 }
 
 // ---------------------------------------------------------------------------
-// PrivateCheckbox — checkbox toggle for channel visibility
-// ---------------------------------------------------------------------------
-
-function PrivateCheckbox({
-  disabled,
-  isPrivate,
-  onChange,
-  testId,
-}: {
-  disabled: boolean;
-  isPrivate: boolean;
-  onChange: (isPrivate: boolean) => void;
-  testId: string;
-}) {
-  const id = React.useId();
-
-  return (
-    <div className="flex items-center gap-2">
-      <Checkbox
-        checked={isPrivate}
-        data-testid={testId}
-        disabled={disabled}
-        id={id}
-        onCheckedChange={(checked) => onChange(checked === true)}
-      />
-      <label
-        className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-sidebar-foreground/70 select-none peer-disabled:cursor-not-allowed peer-disabled:opacity-50"
-        htmlFor={id}
-      >
-        <Lock className="h-3 w-3" />
-        Private channel
-      </label>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// ChannelGroupSection — unified Channels / Forums section
+// ChannelGroupSection — unified Channels / Forums section (no inline form)
 // ---------------------------------------------------------------------------
 
 function ChannelGroupSection({
   browseAriaLabel,
   browseTestId,
-  closeAriaLabel,
   createAriaLabel,
-  createFormTestId,
-  createNameTestId,
-  createDescriptionTestId,
-  createVisibilityTestId,
   groupClassName,
   isActiveChannel,
-  isCreating,
   items,
   listTestId,
-  namePlaceholder,
-  descriptionPlaceholder,
   onBrowse,
+  onCreateClick,
   onSelectChannel,
   selectedChannelId,
   title,
   unreadChannelIds,
-  form,
 }: {
   browseAriaLabel: string;
   browseTestId?: string;
-  closeAriaLabel: string;
   createAriaLabel: string;
-  createFormTestId: string;
-  createNameTestId: string;
-  createDescriptionTestId: string;
-  createVisibilityTestId: string;
   groupClassName?: string;
   isActiveChannel: boolean;
-  isCreating: boolean;
   items: Channel[];
   listTestId: string;
-  namePlaceholder: string;
-  descriptionPlaceholder: string;
   onBrowse: () => void;
+  onCreateClick: () => void;
   onSelectChannel: (channelId: string) => void;
   selectedChannelId: string | null;
   title: string;
   unreadChannelIds: Set<string>;
-  form: ReturnType<typeof useCreateForm>;
 }) {
   return (
     <SidebarGroup className={groupClassName}>
@@ -329,75 +173,11 @@ function ChannelGroupSection({
       <SectionHeaderActions
         browseAriaLabel={browseAriaLabel}
         browseTestId={browseTestId}
-        closeAriaLabel={closeAriaLabel}
         createAriaLabel={createAriaLabel}
-        isCreateOpen={form.isOpen}
         onBrowse={onBrowse}
-        onToggleCreate={form.toggle}
+        onCreateClick={onCreateClick}
       />
       <SidebarGroupContent>
-        {form.isOpen ? (
-          <form
-            className="mb-2 space-y-2 rounded-lg border border-sidebar-border/70 bg-sidebar-accent/60 p-2"
-            data-testid={createFormTestId}
-            onSubmit={(event) => {
-              void form.handleSubmit(event);
-            }}
-          >
-            <Input
-              autoComplete="off"
-              autoCapitalize="none"
-              autoCorrect="off"
-              className="h-8 bg-background/80"
-              data-testid={createNameTestId}
-              disabled={isCreating}
-              onChange={(event) => form.changeName(event.target.value)}
-              placeholder={namePlaceholder}
-              ref={form.inputRef}
-              spellCheck={false}
-              value={form.draftName}
-            />
-            <Input
-              autoComplete="off"
-              className="h-8 bg-background/80"
-              data-testid={createDescriptionTestId}
-              disabled={isCreating}
-              onChange={(event) => form.changeDescription(event.target.value)}
-              placeholder={descriptionPlaceholder}
-              value={form.draftDescription}
-            />
-            <PrivateCheckbox
-              disabled={isCreating}
-              isPrivate={form.draftVisibility === "private"}
-              onChange={(isPrivate) =>
-                form.changeVisibility(isPrivate ? "private" : "open")
-              }
-              testId={createVisibilityTestId}
-            />
-            <div className="flex items-center gap-2">
-              <Button
-                disabled={isCreating || form.draftName.trim().length === 0}
-                size="sm"
-                type="submit"
-              >
-                {isCreating ? "Creating..." : "Create"}
-              </Button>
-              <Button
-                disabled={isCreating}
-                onClick={form.cancel}
-                size="sm"
-                type="button"
-                variant="ghost"
-              >
-                Cancel
-              </Button>
-            </div>
-            {form.errorMessage ? (
-              <p className="text-sm text-destructive">{form.errorMessage}</p>
-            ) : null}
-          </form>
-        ) : null}
-
         {items.length > 0 ? (
           <SidebarMenu data-testid={listTestId}>
             {items.map((channel) => (
@@ -444,41 +224,84 @@ export function AppSidebar({
   onHideDm,
   onOpenDm,
   onSelectAgents,
+  onSelectPulse,
   onSelectWorkflows,
   onSelectHome,
   onSelectChannel,
   onSelectSettings,
+  onSetPresenceStatus,
+  isPresencePending,
 }: AppSidebarProps) {
   const skeletonRows = ["first", "second", "third", "fourth", "fifth", "sixth"];
   const [isNewDmOpen, setIsNewDmOpen] = React.useState(false);
+  const [profilePopoverOpen, setProfilePopoverOpen] = React.useState(false);
+  const [createDialogKind, setCreateDialogKind] =
+    React.useState<CreateChannelKind | null>(null);
 
-  const streamForm = useCreateForm(onCreateChannel, "stream");
-  const forumForm = useCreateForm(onCreateForum, "forum");
-
-  const streamChannels = channels.filter(
-    (channel) => channel.channelType === "stream",
+  const streamChannels = React.useMemo(
+    () => channels.filter((channel) => channel.channelType === "stream"),
+    [channels],
   );
-  const forumChannels = channels.filter(
-    (channel) => channel.channelType === "forum",
+  const forumChannels = React.useMemo(
+    () => channels.filter((channel) => channel.channelType === "forum"),
+    [channels],
   );
-  const directMessages = channels.filter(
-    (channel) => channel.channelType === "dm",
+  const directMessages = React.useMemo(
+    () => channels.filter((channel) => channel.channelType === "dm"),
+    [channels],
   );
+  const isSelectedDirectMessage =
+    selectedView === "channel" &&
+    directMessages.some((channel) => channel.id === selectedChannelId);
+  const shouldLoadDmMetadata = useDeferredLoad({
+    immediate: isSelectedDirectMessage,
+    timeoutMs: 400,
+  });
   const { dmChannelLabels, dmParticipantsByChannelId, dmPresenceByChannelId } =
     useDmSidebarMetadata({
       currentPubkey,
       directMessages,
+      enabled: shouldLoadDmMetadata,
       fallbackDisplayName,
       profileDisplayName: profile?.displayName,
     });
-  const managedAgentsQuery = useManagedAgentsQuery();
+  const shouldLoadAgentCount = useDeferredLoad({
+    immediate: selectedView === "agents",
+    timeoutMs: 250,
+  });
+  const managedAgentsQuery = useManagedAgentsQuery({
+    enabled: shouldLoadAgentCount,
+  });
   const totalAgentCount = managedAgentsQuery.data?.length ?? 0;
   const shouldShowAgentCount =
-    totalAgentCount > 0 || !managedAgentsQuery.isLoading;
+    totalAgentCount > 0 || managedAgentsQuery.isFetched;
   const resolvedDisplayName =
     profile?.displayName?.trim() ||
     fallbackDisplayName?.trim() ||
     "Current identity";
+
+  const isCreatingAny =
+    createDialogKind === "stream"
+      ? isCreatingChannel
+      : createDialogKind === "forum"
+        ? isCreatingForum
+        : false;
+
+  const handleCreateFromDialog = React.useCallback(
+    async (input: {
+      name: string;
+      description?: string;
+      visibility: ChannelVisibility;
+      ttlSeconds?: number;
+    }) => {
+      if (createDialogKind === "stream") {
+        await onCreateChannel(input);
+      } else if (createDialogKind === "forum") {
+        await onCreateForum(input);
+      }
+    },
+    [createDialogKind, onCreateChannel, onCreateForum],
+  );
 
   return (
     <Sidebar
@@ -520,6 +343,18 @@ export function AppSidebar({
                 {Math.min(homeBadgeCount, 99)}
               </SidebarMenuBadge>
             ) : null}
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              data-testid="open-pulse-view"
+              isActive={selectedView === "pulse"}
+              onClick={onSelectPulse}
+              tooltip="Pulse"
+              type="button"
+            >
+              <Activity className="h-4 w-4" />
+              <span>Pulse</span>
+            </SidebarMenuButton>
           </SidebarMenuItem>
           <SidebarMenuItem>
             <SidebarMenuButton
@@ -577,21 +412,13 @@ export function AppSidebar({
             <ChannelGroupSection
               browseAriaLabel="Browse channels"
               browseTestId="browse-channels"
-              closeAriaLabel="Close new stream form"
-              createAriaLabel="Create a stream"
-              createFormTestId="create-stream-form"
-              createNameTestId="create-stream-name"
-              createDescriptionTestId="create-stream-description"
-              createVisibilityTestId="create-stream-visibility"
-              descriptionPlaceholder="What this stream is for"
-              form={streamForm}
+              createAriaLabel="Create a channel"
               groupClassName="pt-1"
               isActiveChannel={selectedView === "channel"}
-              isCreating={isCreatingChannel}
               items={streamChannels}
               listTestId="stream-list"
-              namePlaceholder="release-notes"
               onBrowse={onOpenBrowseChannels}
+              onCreateClick={() => setCreateDialogKind("stream")}
               onSelectChannel={onSelectChannel}
               selectedChannelId={selectedChannelId}
               title="Channels"
@@ -600,20 +427,12 @@ export function AppSidebar({
             <ChannelGroupSection
               browseAriaLabel="Browse forums"
               browseTestId="browse-forums"
-              closeAriaLabel="Close new forum form"
-              createAriaLabel="New forum"
-              createFormTestId="create-forum-form"
-              createNameTestId="create-forum-name"
-              createDescriptionTestId="create-forum-description"
-              createVisibilityTestId="create-forum-visibility"
-              descriptionPlaceholder="What this forum is for"
-              form={forumForm}
+              createAriaLabel="Create a forum"
               isActiveChannel={selectedView === "channel"}
-              isCreating={isCreatingForum}
               items={forumChannels}
               listTestId="forum-list"
-              namePlaceholder="design-discussions"
               onBrowse={onOpenBrowseForums}
+              onCreateClick={() => setCreateDialogKind("forum")}
               onSelectChannel={onSelectChannel}
               selectedChannelId={selectedChannelId}
               title="Forums"
@@ -661,51 +480,69 @@ export function AppSidebar({
       <SidebarFooter>
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton
-              aria-pressed={selectedView === "settings"}
-              className="h-auto gap-3 rounded-xl px-2 py-2"
-              data-testid="open-settings"
-              isActive={selectedView === "settings"}
-              onClick={() => onSelectSettings()}
-              type="button"
+            <ProfilePopover
+              open={profilePopoverOpen}
+              onOpenChange={setProfilePopoverOpen}
+              displayName={resolvedDisplayName}
+              nip05={profile?.nip05Handle}
+              avatarUrl={profile?.avatarUrl ?? null}
+              currentStatus={selfPresenceStatus}
+              isStatusPending={isPresencePending}
+              onSetStatus={onSetPresenceStatus ?? (() => {})}
+              onOpenSettings={onSelectSettings}
             >
-              <div
-                className="flex min-w-0 flex-1 items-center gap-3"
-                data-testid="sidebar-profile-card"
+              <SidebarMenuButton
+                className="h-auto gap-3 rounded-xl px-2 py-2"
+                data-testid="open-settings"
+                type="button"
               >
-                <div className="relative shrink-0">
-                  <ProfileAvatar
-                    avatarUrl={profile?.avatarUrl ?? null}
-                    className="h-10 w-10 rounded-2xl text-sm"
-                    iconClassName="h-5 w-5"
-                    label={resolvedDisplayName}
-                    testId="sidebar-profile-avatar"
-                  />
-                  <span
-                    aria-label={getPresenceLabel(selfPresenceStatus)}
-                    className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-sidebar"
-                    data-testid="self-presence-badge"
-                    role="img"
-                  >
-                    <PresenceDot
-                      className="h-2.5 w-2.5"
-                      status={selfPresenceStatus}
+                <div
+                  className="flex min-w-0 flex-1 items-center gap-3"
+                  data-testid="sidebar-profile-card"
+                >
+                  <div className="relative shrink-0">
+                    <ProfileAvatar
+                      avatarUrl={profile?.avatarUrl ?? null}
+                      className="h-10 w-10 rounded-2xl text-sm"
+                      iconClassName="h-5 w-5"
+                      label={resolvedDisplayName}
+                      testId="sidebar-profile-avatar"
                     />
-                  </span>
+                    <span
+                      aria-label={getPresenceLabel(selfPresenceStatus)}
+                      className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-sidebar"
+                      data-testid="self-presence-badge"
+                      role="img"
+                    >
+                      <PresenceDot
+                        className="h-2.5 w-2.5"
+                        status={selfPresenceStatus}
+                      />
+                    </span>
+                  </div>
+                  <div className="min-w-0">
+                    <p
+                      className="truncate text-sm font-semibold text-current"
+                      data-testid="sidebar-profile-name"
+                    >
+                      {resolvedDisplayName}
+                    </p>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <p
-                    className="truncate text-sm font-semibold text-current"
-                    data-testid="sidebar-profile-name"
-                  >
-                    {resolvedDisplayName}
-                  </p>
-                </div>
-              </div>
-            </SidebarMenuButton>
+              </SidebarMenuButton>
+            </ProfilePopover>
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarFooter>
+
+      <CreateChannelDialog
+        channelKind={createDialogKind}
+        isCreating={isCreatingAny}
+        onOpenChange={(open) => {
+          if (!open) setCreateDialogKind(null);
+        }}
+        onCreate={handleCreateFromDialog}
+      />
 
       <NewDirectMessageDialog
         currentPubkey={currentPubkey}

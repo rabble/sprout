@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { installMockBridge } from "../helpers/bridge";
+import { openProfileMenu, openSettings } from "../helpers/settings";
 
 test.beforeEach(async ({ page }) => {
   await installMockBridge(page);
@@ -13,11 +14,8 @@ test("updates the relay-backed profile from settings", async ({ page }) => {
   const about = `Coordinating relay profile setup ${stamp}`;
   await page.goto("/");
 
-  await page.getByTestId("open-settings").click();
-  await expect(page.getByTestId("settings-view")).toBeVisible();
-  await page.getByTestId("settings-nav-profile").click();
+  await openSettings(page, "profile");
   await expect(page.getByTestId("settings-title")).toHaveText("Settings");
-  await expect(page.getByTestId("open-settings")).toHaveCount(0);
 
   await expect(page.getByTestId("profile-pubkey")).toContainText("deadbeef");
   await expect(page.getByTestId("profile-nip05")).toContainText("Not set");
@@ -38,9 +36,7 @@ test("updates the relay-backed profile from settings", async ({ page }) => {
   await expect(page.getByTestId("chat-title")).toHaveText("Home");
   await expect(page.getByTestId("open-settings")).toBeVisible();
 
-  await page.getByTestId("open-settings").click();
-  await expect(page.getByTestId("settings-view")).toBeVisible();
-  await page.getByTestId("settings-nav-profile").click();
+  await openSettings(page, "profile");
   await expect(page.getByTestId("profile-display-name")).toHaveValue(
     displayName,
   );
@@ -49,45 +45,45 @@ test("updates the relay-backed profile from settings", async ({ page }) => {
   await expect(page.getByTestId("profile-about")).toHaveValue(about);
 });
 
-test("updates presence from settings", async ({ page }) => {
+test("updates presence from the profile menu", async ({ page }) => {
   await page.goto("/");
 
-  await page.getByTestId("open-settings").click();
-  await expect(page.getByTestId("settings-view")).toBeVisible();
-  await page.getByTestId("settings-nav-presence").click();
-  await expect(page.getByTestId("presence-current-status")).toContainText(
-    "Offline",
-  );
+  await openProfileMenu(page);
+  await expect(
+    page.getByTestId("profile-popover-current-status"),
+  ).toContainText("Offline");
 
-  await page.getByTestId("presence-option-away").click();
-  await expect(page.getByTestId("presence-current-status")).toContainText(
-    "Away",
-  );
+  await page.getByTestId("profile-popover-status-away").click();
+  await openProfileMenu(page);
+  await expect(
+    page.getByTestId("profile-popover-current-status"),
+  ).toContainText("Away");
 
-  await page.getByTestId("settings-close").click();
-  await expect(page.getByTestId("chat-title")).toHaveText("Home");
-
-  await page.getByTestId("open-settings").click();
-  await page.getByTestId("settings-nav-presence").click();
-  await expect(page.getByTestId("presence-current-status")).toContainText(
-    "Away",
-  );
-
-  await page.getByTestId("presence-option-offline").click();
-  await expect(page.getByTestId("presence-current-status")).toContainText(
-    "Offline",
-  );
+  await page.getByTestId("profile-popover-status-offline").click();
+  await openProfileMenu(page);
+  await expect(
+    page.getByTestId("profile-popover-current-status"),
+  ).toContainText("Offline");
 });
 
 test("notification settings drive the Home badge and desktop alerts", async ({
   page,
 }) => {
+  async function getAppBadgeCount() {
+    return page.evaluate(() => {
+      const win = window as Window & {
+        __SPROUT_E2E_APP_BADGE_COUNT__?: number;
+      };
+
+      return win.__SPROUT_E2E_APP_BADGE_COUNT__ ?? 0;
+    });
+  }
+
   await page.goto("/");
   await expect(page.getByTestId("sidebar-home-count")).toHaveCount(0);
+  await expect.poll(getAppBadgeCount).toBe(0);
 
-  await page.getByTestId("open-settings").click();
-  await expect(page.getByTestId("settings-view")).toBeVisible();
-  await page.getByTestId("settings-nav-notifications").click();
+  await openSettings(page, "notifications");
   await expect(page.getByTestId("settings-notifications")).toBeVisible();
   await expect(page.getByTestId("notifications-desktop-state")).toContainText(
     "Off",
@@ -137,6 +133,7 @@ test("notification settings drive the Home badge and desktop alerts", async ({
   });
 
   await expect(page.getByTestId("sidebar-home-count")).toHaveText("1");
+  await expect.poll(getAppBadgeCount).toBe(1);
 
   await expect
     .poll(() =>
@@ -171,36 +168,166 @@ test("notification settings drive the Home badge and desktop alerts", async ({
     },
   ]);
 
-  await page.getByTestId("open-settings").click();
-  await page.getByTestId("settings-nav-notifications").click();
+  const clickedNotification = await page.evaluate(() => {
+    const win = window as Window & {
+      __SPROUT_E2E_CLICK_NOTIFICATION__?: (index: number) => boolean;
+    };
+
+    return win.__SPROUT_E2E_CLICK_NOTIFICATION__?.(0) ?? false;
+  });
+  expect(clickedNotification).toBe(true);
+
+  await expect(page.getByTestId("chat-title")).toHaveText("engineering");
+  await expect(page.getByTestId("message-timeline")).toContainText(
+    "Please review the rollout checklist.",
+  );
+
+  await openSettings(page, "notifications");
   await page.getByTestId("notifications-home-badge-toggle").click();
   await page.getByTestId("settings-close").click();
-  await expect(page.getByTestId("chat-title")).toHaveText("general");
+  await expect(page.getByTestId("chat-title")).toHaveText("engineering");
   await expect(page.getByTestId("sidebar-home-count")).toHaveCount(0);
+  await expect.poll(getAppBadgeCount).toBe(0);
 
-  await page.getByTestId("open-settings").click();
-  await page.getByTestId("settings-nav-notifications").click();
+  await openSettings(page, "notifications");
   await page.getByTestId("notifications-home-badge-toggle").click();
   await page.getByTestId("settings-close").click();
   await expect(page.getByTestId("sidebar-home-count")).toHaveText("1");
+  await expect.poll(getAppBadgeCount).toBe(1);
 
   await page.getByRole("button", { name: "Home" }).click();
   await expect(page.getByTestId("chat-title")).toHaveText("Home");
   await expect(page.getByTestId("sidebar-home-count")).toHaveCount(0);
+  await expect.poll(getAppBadgeCount).toBe(0);
+});
+
+test("desktop notification clicks open the matching forum thread", async ({
+  page,
+}) => {
+  await page.goto("/");
+
+  await openSettings(page, "notifications");
+  await page.getByTestId("notifications-desktop-toggle").click();
+  await expect(page.getByTestId("notifications-desktop-state")).toContainText(
+    "On",
+  );
+  await page.getByTestId("settings-close").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("Home");
+
+  await page.evaluate(() => {
+    const win = window as Window & {
+      __SPROUT_E2E_PUSH_MOCK_FEED_ITEM__?: (item: {
+        category: "mention" | "needs_action" | "activity" | "agent_activity";
+        channel_id: string | null;
+        channel_name: string;
+        content: string;
+        created_at: number;
+        id: string;
+        kind: number;
+        pubkey: string;
+        tags: string[][];
+      }) => unknown;
+    };
+
+    win.__SPROUT_E2E_PUSH_MOCK_FEED_ITEM__?.({
+      category: "mention",
+      channel_id: "a27e1ee9-76a6-5bdf-a5d5-1d85610dad11",
+      channel_name: "watercooler",
+      content: "Release checklist: async feedback thread.",
+      created_at: Math.floor(Date.now() / 1000) + 5,
+      id: "mock-forum-release-thread",
+      kind: 45001,
+      pubkey:
+        "953d3363262e86b770419834c53d2446409db6d918a57f8f339d495d54ab001f",
+      tags: [["h", "a27e1ee9-76a6-5bdf-a5d5-1d85610dad11"]],
+    });
+  });
+
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const win = window as Window & {
+          __SPROUT_E2E_NOTIFICATIONS__?: Array<{
+            body: string | null;
+            title: string;
+          }>;
+        };
+
+        return win.__SPROUT_E2E_NOTIFICATIONS__?.length ?? 0;
+      }),
+    )
+    .toBe(1);
+
+  const clickedNotification = await page.evaluate(() => {
+    const win = window as Window & {
+      __SPROUT_E2E_CLICK_NOTIFICATION__?: (index: number) => boolean;
+    };
+
+    return win.__SPROUT_E2E_CLICK_NOTIFICATION__?.(0) ?? false;
+  });
+  expect(clickedNotification).toBe(true);
+
+  await expect(page.getByTestId("chat-title")).toHaveText("watercooler");
+  await expect(
+    page.getByRole("button", { name: "Back to posts" }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Release checklist: async feedback thread."),
+  ).toBeVisible();
 });
 
 test("opens settings with the keyboard shortcut and updates theme", async ({
   page,
 }) => {
   await page.goto("/");
+  await expect(page.getByTestId("chat-title")).toHaveText("Home");
 
   await page.keyboard.press(
     process.platform === "darwin" ? "Meta+," : "Control+,",
   );
 
   await expect(page.getByTestId("settings-view")).toBeVisible();
+  await expect(page.getByTestId("settings-nav-appearance")).toBeVisible();
   await page.getByTestId("settings-nav-appearance").click();
-  await page.getByTestId("theme-option-dark").click();
+
+  // Default theme is catppuccin-macchiato (dark)
+  await expect
+    .poll(() =>
+      page.evaluate(() => document.documentElement.classList.contains("dark")),
+    )
+    .toBe(true);
+
+  // Switch to a light theme — verifies dark→light transition
+  await page.getByTestId("theme-option-github-light").click();
+
+  await expect
+    .poll(() =>
+      page.evaluate(() => document.documentElement.classList.contains("light")),
+    )
+    .toBe(true);
+
+  await expect
+    .poll(() =>
+      page.evaluate(() => document.documentElement.classList.contains("dark")),
+    )
+    .toBe(false);
+
+  // CSS variables are set on the root element (the real theming mechanism)
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        document.documentElement.style.getPropertyValue("--background").trim(),
+      ),
+    )
+    .toBeTruthy();
+
+  // Theme name persists in localStorage
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("sprout-theme")))
+    .toBe("github-light");
+
+  // Switch back to a dark theme — verifies light→dark transition
+  await page.getByTestId("theme-option-dracula").click();
 
   await expect
     .poll(() =>
@@ -208,6 +335,11 @@ test("opens settings with the keyboard shortcut and updates theme", async ({
     )
     .toBe(true);
 
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("sprout-theme")))
+    .toBe("dracula");
+
+  // Close settings with keyboard shortcut
   await page.keyboard.press(
     process.platform === "darwin" ? "Meta+," : "Control+,",
   );
@@ -217,6 +349,7 @@ test("opens settings with the keyboard shortcut and updates theme", async ({
 
 test("supports webview zoom keyboard shortcuts", async ({ page }) => {
   await page.goto("/");
+  await expect(page.getByTestId("chat-title")).toHaveText("Home");
 
   await page.keyboard.press(
     process.platform === "darwin" ? "Meta+Shift+Equal" : "Control+Shift+Equal",
@@ -257,9 +390,7 @@ test("supports webview zoom keyboard shortcuts", async ({ page }) => {
 test("shows doctor checks for local sprout tooling", async ({ page }) => {
   await page.goto("/");
 
-  await page.getByTestId("open-settings").click();
-  await expect(page.getByTestId("settings-view")).toBeVisible();
-  await page.getByTestId("settings-nav-doctor").click();
+  await openSettings(page, "doctor");
 
   await expect(page.getByTestId("settings-doctor")).toBeVisible();
   await expect(page.getByTestId("doctor-check-admin")).toContainText(

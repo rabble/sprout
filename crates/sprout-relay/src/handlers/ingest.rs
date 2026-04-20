@@ -12,14 +12,17 @@ use uuid::Uuid;
 use nostr::Event;
 use sprout_auth::Scope;
 use sprout_core::kind::{
-    event_kind_u32, KIND_AUTH, KIND_CANVAS, KIND_DELETION, KIND_FORUM_COMMENT, KIND_FORUM_POST,
-    KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_MEMBER_ADDED_NOTIFICATION,
+    event_kind_u32, is_parameterized_replaceable, KIND_AUTH, KIND_CANVAS, KIND_CONTACT_LIST,
+    KIND_DELETION, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP,
+    KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES, KIND_HUDDLE_PARTICIPANT_JOINED,
+    KIND_HUDDLE_PARTICIPANT_LEFT, KIND_HUDDLE_RECORDING_AVAILABLE, KIND_HUDDLE_STARTED,
+    KIND_HUDDLE_TRACK_PUBLISHED, KIND_LONG_FORM, KIND_MEMBER_ADDED_NOTIFICATION,
     KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT,
     KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST,
     KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER, KIND_PRESENCE_UPDATE,
     KIND_PROFILE, KIND_REACTION, KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_BOOKMARKED,
     KIND_STREAM_MESSAGE_DIFF, KIND_STREAM_MESSAGE_EDIT, KIND_STREAM_MESSAGE_PINNED,
-    KIND_STREAM_MESSAGE_SCHEDULED, KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER,
+    KIND_STREAM_MESSAGE_SCHEDULED, KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER, KIND_TEXT_NOTE,
 };
 use sprout_core::verification::verify_event;
 
@@ -49,6 +52,8 @@ pub enum IngestAuth {
         pubkey: nostr::PublicKey,
         /// Permission scopes granted to this connection.
         scopes: Vec<Scope>,
+        /// Token-level channel restriction, if the WebSocket auth used an API token.
+        channel_ids: Option<Vec<Uuid>>,
         /// WebSocket connection identifier.
         conn_id: Uuid,
     },
@@ -98,7 +103,11 @@ impl IngestAuth {
     /// Token-level channel restriction (Http/ApiToken only).
     pub fn channel_ids(&self) -> Option<&[Uuid]> {
         match self {
-            Self::Http {
+            Self::Nip42 {
+                channel_ids: Some(ids),
+                ..
+            }
+            | Self::Http {
                 channel_ids: Some(ids),
                 ..
             } => Some(ids),
@@ -141,6 +150,8 @@ pub enum IngestError {
 fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static str> {
     match kind {
         KIND_PROFILE => Ok(Scope::UsersWrite),
+        KIND_TEXT_NOTE | KIND_LONG_FORM => Ok(Scope::MessagesWrite),
+        KIND_CONTACT_LIST => Ok(Scope::UsersWrite),
         KIND_DELETION
         | KIND_REACTION
         | KIND_GIFT_WRAP
@@ -173,6 +184,14 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         }
         KIND_NIP29_CREATE_GROUP | KIND_CANVAS => Ok(Scope::ChannelsWrite),
         KIND_NIP29_JOIN_REQUEST | KIND_NIP29_LEAVE_REQUEST => Ok(Scope::ChannelsRead),
+        // Huddle lifecycle events + guidelines
+        KIND_HUDDLE_STARTED
+        | KIND_HUDDLE_PARTICIPANT_JOINED
+        | KIND_HUDDLE_PARTICIPANT_LEFT
+        | KIND_HUDDLE_ENDED
+        | KIND_HUDDLE_TRACK_PUBLISHED
+        | KIND_HUDDLE_RECORDING_AVAILABLE
+        | KIND_HUDDLE_GUIDELINES => Ok(Scope::ChannelsWrite),
         _ => Err("restricted: unknown event kind"),
     }
 }
@@ -239,6 +258,24 @@ pub(crate) async fn derive_reaction_channel(
     }
 }
 
+/// Kinds that are always global (`channel_id = NULL`).
+///
+/// If a client includes a stray `h` tag on these kinds, the ingest pipeline
+/// sets `channel_id = None` — these events are never channel-scoped.
+///
+/// Note: the raw `h` tag remains on the stored event (Nostr events are signed,
+/// so tags cannot be stripped without invalidating the signature). The read-path
+/// filter matching in `filter.rs` treats explicit `h` tags as authoritative,
+/// which means a stray `h` tag can still match `#h` queries. This is a known
+/// limitation affecting all global-only kinds and should be addressed in the
+/// filter layer as a follow-up.
+pub(crate) fn is_global_only_kind(kind: u32) -> bool {
+    matches!(
+        kind,
+        KIND_PROFILE | KIND_TEXT_NOTE | KIND_CONTACT_LIST | KIND_LONG_FORM
+    )
+}
+
 /// Kinds that require an `h` tag for channel scoping.
 pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
     matches!(
@@ -262,6 +299,12 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
             | KIND_NIP29_DELETE_EVENT
             | KIND_NIP29_DELETE_GROUP
             | KIND_NIP29_LEAVE_REQUEST
+            // Huddle lifecycle events + guidelines
+            | KIND_HUDDLE_STARTED
+            | KIND_HUDDLE_PARTICIPANT_JOINED
+            | KIND_HUDDLE_PARTICIPANT_LEFT
+            | KIND_HUDDLE_ENDED
+            | KIND_HUDDLE_GUIDELINES
     )
 }
 
@@ -779,7 +822,7 @@ pub async fn ingest_event(
     }
 
     // ── 5. Channel resolution ────────────────────────────────────────────
-    let channel_id = if kind_u32 == KIND_REACTION {
+    let mut channel_id = if kind_u32 == KIND_REACTION {
         match derive_reaction_channel(&state.db, &event).await {
             ReactionChannelResult::Channel(ch_id) => Some(ch_id),
             ReactionChannelResult::NoChannel => None,
@@ -840,6 +883,11 @@ pub async fn ingest_event(
         extract_channel_id(&event)
     };
 
+    // ── 5b. Global-only kinds ignore h-tags ─────────────────────────────
+    if is_global_only_kind(kind_u32) {
+        channel_id = None;
+    }
+
     // ── 6. h-tag requirement ─────────────────────────────────────────────
     if requires_h_channel_scope(kind_u32) && channel_id.is_none() {
         return Err(IngestError::Rejected(
@@ -850,12 +898,13 @@ pub async fn ingest_event(
     // ── 7. Token channel access ──────────────────────────────────────────
     if let Some(ch_id) = channel_id {
         check_token_channel_access(&auth, ch_id).map_err(IngestError::AuthFailed)?;
-    } else if kind_u32 == KIND_NIP29_CREATE_GROUP && auth.channel_ids().is_some() {
-        // Channel-scoped tokens cannot create channels outside their scope.
-        // kind:9007 without an h-tag would auto-create a server-assigned UUID,
-        // bypassing the token's channel restriction.
+    } else if auth.channel_ids().is_some() {
+        // Channel-scoped tokens cannot publish global events — that would bypass
+        // the token's channel restriction. This covers kind:1 (global text notes),
+        // kind:3 (contact lists), kind:0 (profiles), and kind:9007 (create-group
+        // without an h-tag, which would auto-assign a server UUID).
         return Err(IngestError::AuthFailed(
-            "restricted: channel-scoped tokens must include an h tag for create-group".into(),
+            "restricted: channel-scoped tokens cannot publish global events".into(),
         ));
     }
 
@@ -1002,6 +1051,8 @@ pub async fn ingest_event(
                 }
             });
 
+            let ttl_seconds = super::resolve_ttl(&event, state.config.ephemeral_ttl_override);
+
             let actor_bytes = event.pubkey.serialize().to_vec();
             let (_, was_created) = state
                 .db
@@ -1012,6 +1063,7 @@ pub async fn ingest_event(
                     visibility,
                     description.as_deref(),
                     &actor_bytes,
+                    ttl_seconds,
                 )
                 .await
                 .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
@@ -1220,11 +1272,27 @@ pub async fn ingest_event(
         });
     }
 
-    let (stored_event, was_inserted) = if kind_u32 == KIND_PROFILE {
-        // kind:0 is replaceable — use addressable event storage.
+    let (stored_event, was_inserted) = if sprout_core::kind::is_replaceable(kind_u32) {
+        // NIP-16 replaceable event — atomic replace with stale-write protection.
+        // channel_id is None for global kinds (0, 1, 3) due to step 5b above.
         state
             .db
-            .replace_addressable_event(&event, None)
+            .replace_addressable_event(&event, channel_id)
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: {e}")))?
+    } else if is_parameterized_replaceable(kind_u32) {
+        // NIP-33 parameterized replaceable — keyed by (kind, pubkey, d_tag).
+        let d_tag = sprout_db::event::extract_d_tag(&event).unwrap_or_default();
+        if d_tag.len() > sprout_db::event::D_TAG_MAX_LEN {
+            return Err(IngestError::Rejected(format!(
+                "invalid: d tag too long ({} bytes, max {})",
+                d_tag.len(),
+                sprout_db::event::D_TAG_MAX_LEN,
+            )));
+        }
+        state
+            .db
+            .replace_parameterized_event(&event, &d_tag, channel_id)
             .await
             .map_err(|e| IngestError::Internal(format!("error: {e}")))?
     } else {
@@ -1261,6 +1329,17 @@ pub async fn ingest_event(
         });
     }
 
+    // ── 20b. Bump ephemeral channel TTL deadline ──────────────────────
+    // Any successfully stored channel-scoped event keeps the channel alive.
+    // Skip kind:9007 (create) — the deadline was just set during creation.
+    if let Some(ch_id) = channel_id {
+        if kind_u32 != KIND_NIP29_CREATE_GROUP {
+            if let Err(e) = state.db.bump_ttl_deadline(ch_id).await {
+                warn!(channel = %ch_id, "TTL deadline bump failed: {e}");
+            }
+        }
+    }
+
     // ── 21. Side effects ─────────────────────────────────────────────────
     if crate::handlers::side_effects::is_side_effect_kind(kind_u32) {
         if let Err(e) =
@@ -1287,8 +1366,8 @@ pub async fn ingest_event(
 mod tests {
     use super::*;
     use sprout_core::kind::{
-        KIND_CANVAS, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_PRESENCE_UPDATE,
-        KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_DIFF,
+        KIND_CANVAS, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_LONG_FORM,
+        KIND_PRESENCE_UPDATE, KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_DIFF,
     };
 
     #[test]
@@ -1345,12 +1424,53 @@ mod tests {
     }
 
     #[test]
+    fn long_form_is_in_scope_allowlist() {
+        let dummy = make_dummy_event();
+        assert!(
+            required_scope_for_kind(KIND_LONG_FORM, &dummy).is_ok(),
+            "KIND_LONG_FORM (30023) should be accepted"
+        );
+    }
+
+    #[test]
+    fn long_form_requires_messages_write_scope() {
+        let dummy = make_dummy_event();
+        assert_eq!(
+            required_scope_for_kind(KIND_LONG_FORM, &dummy).unwrap(),
+            Scope::MessagesWrite,
+        );
+    }
+
+    #[test]
+    fn long_form_does_not_require_h_tag() {
+        // kind:30023 is global (author-owned, not channel-scoped)
+        assert!(!requires_h_channel_scope(KIND_LONG_FORM));
+    }
+
+    #[test]
+    fn long_form_is_global_only() {
+        // kind:30023 is always global — ingest nulls channel_id even if an h-tag is present
+        assert!(is_global_only_kind(KIND_LONG_FORM));
+    }
+
+    #[test]
+    fn global_only_and_channel_scoped_are_disjoint() {
+        // A kind cannot be both global-only and channel-scoped
+        for kind in 0..=65535u32 {
+            assert!(
+                !(is_global_only_kind(kind) && requires_h_channel_scope(kind)),
+                "kind {kind} is both global-only and channel-scoped"
+            );
+        }
+    }
+
+    #[test]
     fn ephemeral_kinds_not_in_scope_allowlist() {
         assert!(required_scope_for_kind(KIND_PRESENCE_UPDATE, &make_dummy_event()).is_err());
     }
 
     #[test]
-    fn per_kind_scope_allowlist_covers_all_18_migrated_kinds() {
+    fn per_kind_scope_allowlist_covers_all_migrated_kinds() {
         let dummy = make_dummy_event();
         let migrated = [
             KIND_PROFILE,
@@ -1371,6 +1491,7 @@ mod tests {
             KIND_FORUM_POST,
             KIND_FORUM_VOTE,
             KIND_FORUM_COMMENT,
+            KIND_LONG_FORM,
         ];
         for kind in migrated {
             assert!(
@@ -1421,6 +1542,7 @@ mod tests {
         let ws_auth = IngestAuth::Nip42 {
             pubkey: keys.public_key(),
             scopes: vec![],
+            channel_ids: None,
             conn_id: uuid::Uuid::new_v4(),
         };
         assert!(

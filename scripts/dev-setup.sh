@@ -130,6 +130,14 @@ if [[ ! -f "${SCHEMA_FILE}" ]]; then
   warn "No schema.sql found at ${SCHEMA_FILE}. Skipping."
 else
   if [[ -x "${PGSCHEMA}" ]]; then
+    # pgschema uses CREATE INDEX CONCURRENTLY for new indexes, which Postgres
+    # does not support on partitioned tables. Pre-create any such indexes here
+    # so pgschema sees them as already existing and skips the CONCURRENTLY path.
+    log "Pre-creating indexes on partitioned tables (if needed)..."
+    docker exec sprout-postgres psql -U "${PGUSER}" -d "${PGDATABASE}" -q -c \
+      "CREATE INDEX IF NOT EXISTS idx_events_parameterized ON events (kind, pubkey, d_tag, deleted_at) WHERE d_tag IS NOT NULL;" \
+      2>/dev/null || true
+
     log "Using pgschema for migrations..."
     attempts=0
     max_attempts=10
@@ -151,6 +159,17 @@ else
       sleep 2
     done
     success "Migrations applied via pgschema"
+
+    # Run data backfills (idempotent — safe to re-run).
+    BACKFILL_DIR="${REPO_ROOT}/scripts"
+    if [[ -f "${BACKFILL_DIR}/backfill-d-tag.sql" ]]; then
+      log "Running d_tag backfill for NIP-33 events..."
+      if psql "${DATABASE_URL}" -f "${BACKFILL_DIR}/backfill-d-tag.sql" 2>/dev/null; then
+        success "d_tag backfill complete"
+      else
+        warn "d_tag backfill failed (relay startup will retry automatically)"
+      fi
+    fi
   else
     error "pgschema not found at ${PGSCHEMA}. Run: ./bin/hermit install pgschema"
     exit 1

@@ -53,6 +53,7 @@ export function CreateAgentDialog({
   const [agentCommand, setAgentCommand] = React.useState("goose");
   const [agentArgs, setAgentArgs] = React.useState("acp");
   const [mcpCommand, setMcpCommand] = React.useState("sprout-mcp-server");
+  const [mcpToolsets, setMcpToolsets] = React.useState("");
   const prereqsQuery = useManagedAgentPrereqsQuery(acpCommand, mcpCommand);
   const [name, setName] = React.useState("");
   const [relayUrl, setRelayUrl] = React.useState("");
@@ -213,6 +214,7 @@ export function CreateAgentDialog({
     setAgentCommand("goose");
     setAgentArgs("acp");
     setMcpCommand("sprout-mcp-server");
+    setMcpToolsets("");
     setTurnTimeoutSeconds("320");
     setParallelism("3");
     setSystemPrompt("");
@@ -355,6 +357,7 @@ export function CreateAgentDialog({
               .map((value) => value.trim())
               .filter((value) => value.length > 0),
             mcpCommand: mcpCommand.trim() || undefined,
+            mcpToolsets: mcpToolsets.trim() || undefined,
             turnTimeoutSeconds:
               Number.parseInt(turnTimeoutSeconds, 10) > 0
                 ? Number.parseInt(turnTimeoutSeconds, 10)
@@ -421,9 +424,9 @@ export function CreateAgentDialog({
             {/* Provider mode: trust warning + config fields */}
             {isProviderMode && selectedBackendProvider ? (
               <div className="space-y-4">
-                <div className="flex gap-3 rounded-2xl border border-amber-400/60 bg-amber-50/60 px-4 py-3 dark:border-amber-500/40 dark:bg-amber-950/30">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <p className="text-sm text-amber-800 dark:text-amber-300">
+                <div className="flex gap-3 rounded-2xl border border-warning/30 bg-warning-bg px-4 py-3">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+                  <p className="text-sm text-warning">
                     This provider at{" "}
                     <span className="font-mono font-medium">
                       {selectedBackendProvider.binaryPath}
@@ -530,11 +533,13 @@ export function CreateAgentDialog({
                       agentArgs={agentArgs}
                       agentCommand={agentCommand}
                       mcpCommand={mcpCommand}
+                      mcpToolsets={mcpToolsets}
                       onParallelismChange={setParallelism}
                       onAcpCommandChange={setAcpCommand}
                       onAgentArgsChange={setAgentArgs}
                       onAgentCommandChange={setAgentCommand}
                       onMcpCommandChange={setMcpCommand}
+                      onMcpToolsetsChange={setMcpToolsets}
                       onRelayUrlChange={setRelayUrl}
                       onSystemPromptChange={setSystemPrompt}
                       onTurnTimeoutChange={setTurnTimeoutSeconds}

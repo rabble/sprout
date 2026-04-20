@@ -30,6 +30,8 @@ const MIN_QUERY_LENGTH = 2;
 
 function describeSearchHit(hit: SearchHit) {
   switch (hit.kind) {
+    case 1:
+      return "Note";
     case 45001:
       return "Forum post";
     case 45003:
@@ -183,27 +185,6 @@ export function SearchDialog({
   }, [query]);
 
   React.useEffect(() => {
-    function handleKeyDown(event: KeyboardEvent) {
-      if (
-        event.key.toLowerCase() !== "k" ||
-        !(event.metaKey || event.ctrlKey) ||
-        event.altKey ||
-        event.shiftKey
-      ) {
-        return;
-      }
-
-      event.preventDefault();
-      onOpenChange(true);
-    }
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [onOpenChange]);
-
-  React.useEffect(() => {
     if (!open) {
       setQuery("");
       setDebouncedQuery("");
@@ -317,7 +298,9 @@ export function SearchDialog({
 
               <div className="space-y-2">
                 {results.map((hit, index) => {
-                  const channel = channelLookup.get(hit.channelId);
+                  const channel = hit.channelId
+                    ? channelLookup.get(hit.channelId)
+                    : undefined;
                   const authorLabel = resolveUserLabel({
                     pubkey: hit.pubkey,
                     currentPubkey,

@@ -14,7 +14,7 @@ use sprout_search::SearchQuery;
 
 use crate::state::AppState;
 
-use super::extract_auth_context;
+use super::{constrain_channel_ids, extract_auth_context};
 
 /// Query parameters for the search endpoint.
 #[derive(Debug, Deserialize)]
@@ -42,16 +42,29 @@ pub async fn search_handler(
     let query_str = params.q.unwrap_or_default();
     let per_page = params.limit.unwrap_or(20).min(100);
 
-    let channel_ids = state
-        .db
-        .get_accessible_channel_ids(&pubkey_bytes)
-        .await
-        .unwrap_or_default();
+    let channel_ids = constrain_channel_ids(
+        state
+            .db
+            .get_accessible_channel_ids(&pubkey_bytes)
+            .await
+            .unwrap_or_default(),
+        ctx.channel_ids.as_deref(),
+    );
 
-    // Build Typesense filter_by: channel_id:=[id1,id2,...]
-    let filter_by = if channel_ids.is_empty() {
-        // No accessible channels — return empty results immediately.
+    // Channel-restricted tokens must stay within their allowlist; unrestricted callers
+    // may also see global events.
+    let include_global = ctx.channel_ids.is_none();
+    if channel_ids.is_empty() && !include_global {
         return Ok(Json(serde_json::json!({ "hits": [], "found": 0 })));
+    }
+    let filter_by = if channel_ids.is_empty() {
+        Some("channel_id:=__global__".to_string())
+    } else if include_global {
+        let ids: Vec<String> = channel_ids.iter().map(|id| id.to_string()).collect();
+        Some(format!(
+            "(channel_id:=[{}] || channel_id:=__global__)",
+            ids.join(",")
+        ))
     } else {
         let ids: Vec<String> = channel_ids.iter().map(|id| id.to_string()).collect();
         Some(format!("channel_id:=[{}]", ids.join(",")))
@@ -82,19 +95,15 @@ pub async fn search_handler(
         .map(|c| (c.id.to_string(), c.name))
         .collect();
 
-    // Filter out hits with no channel_id (spec requirement: "Exclude hits with channel_id: None").
-    // This also prevents a deserialization mismatch — the desktop expects channel_id: String.
+    // Global events have channel_id: null — include them in results.
     let hits: Vec<serde_json::Value> = search_result
         .hits
         .into_iter()
-        .filter(|hit| hit.channel_id.is_some())
         .map(|hit| {
-            let channel_name = hit
+            let channel_name: Option<&String> = hit
                 .channel_id
                 .as_deref()
-                .and_then(|id| channel_name_map.get(id))
-                .cloned()
-                .unwrap_or_default();
+                .and_then(|id| channel_name_map.get(id));
             serde_json::json!({
                 "event_id": hit.event_id,
                 "content": hit.content,

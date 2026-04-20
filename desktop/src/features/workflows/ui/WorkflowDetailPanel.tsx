@@ -1,4 +1,4 @@
-import { Pencil, Play, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Pencil, Play, X } from "lucide-react";
 import * as React from "react";
 
 import {
@@ -10,6 +10,12 @@ import {
 import { WorkflowRunTrace } from "@/features/workflows/ui/WorkflowRunTrace";
 import type { Workflow } from "@/shared/api/types";
 import { Button } from "@/shared/ui/button";
+import { Skeleton } from "@/shared/ui/skeleton";
+import {
+  getWorkflowDescription,
+  getWorkflowDisplayStatus,
+  getWorkflowTriggerSummary,
+} from "./workflowDefinition";
 
 type WorkflowDetailPanelProps = {
   workflowId: string;
@@ -29,10 +35,14 @@ export function WorkflowDetailPanel({
 
   const workflow = workflowQuery.data;
   const runs = runsQuery.data ?? [];
-  const selectedRun = selectedRunId
-    ? (runs.find((r) => r.id === selectedRunId) ?? null)
-    : null;
   const approvalsQuery = useRunApprovalsQuery(workflowId, selectedRunId);
+  const workflowDescription = workflow
+    ? getWorkflowDescription(workflow.definition)
+    : null;
+  const triggerSummary = workflow
+    ? getWorkflowTriggerSummary(workflow.definition)
+    : null;
+  const workflowStatus = workflow ? getWorkflowDisplayStatus(workflow) : null;
 
   async function handleTrigger() {
     try {
@@ -49,9 +59,32 @@ export function WorkflowDetailPanel({
       data-testid="workflow-detail-panel"
     >
       <div className="flex items-center justify-between border-b px-4 py-3">
-        <h3 className="truncate text-sm font-semibold">
-          {workflow?.name ?? "Loading..."}
-        </h3>
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            {workflow ? (
+              <h3 className="truncate text-sm font-semibold">
+                {workflow.name}
+              </h3>
+            ) : (
+              <Skeleton className="h-4 w-36" />
+            )}
+            {workflowStatus ? <RunStatusBadge status={workflowStatus} /> : null}
+          </div>
+          {workflowDescription ? (
+            <p className="mt-1 truncate text-xs text-muted-foreground">
+              {workflowDescription}
+            </p>
+          ) : workflowQuery.isLoading ? (
+            <Skeleton className="mt-1 h-3 w-full max-w-64" />
+          ) : null}
+          {triggerSummary ? (
+            <p className="mt-1 truncate text-xs text-muted-foreground">
+              {triggerSummary}
+            </p>
+          ) : workflowQuery.isLoading ? (
+            <Skeleton className="mt-1 h-3 w-40" />
+          ) : null}
+        </div>
         <div className="flex items-center gap-1">
           {workflow ? (
             <Button
@@ -64,7 +97,7 @@ export function WorkflowDetailPanel({
             </Button>
           ) : null}
           <Button
-            disabled={triggerMutation.isPending}
+            disabled={triggerMutation.isPending || workflowQuery.isLoading}
             onClick={() => void handleTrigger()}
             size="sm"
             variant="outline"
@@ -89,7 +122,10 @@ export function WorkflowDetailPanel({
         </div>
       ) : null}
 
-      <div className="flex-1 overflow-y-auto">
+      <div
+        className="flex-1 overflow-y-auto"
+        data-scroll-restoration-id={`workflow-detail:${workflowId}`}
+      >
         {workflow ? (
           <div className="space-y-4 p-4">
             <div>
@@ -109,53 +145,119 @@ export function WorkflowDetailPanel({
                 <p className="text-sm text-muted-foreground">No runs yet.</p>
               ) : (
                 <div className="space-y-2">
-                  {runs.map((run) => (
-                    <button
-                      className={`w-full rounded-md border px-3 py-2 text-left text-xs transition-colors hover:bg-muted/50 ${
-                        selectedRunId === run.id
-                          ? "border-primary bg-primary/5"
-                          : ""
-                      }`}
-                      key={run.id}
-                      onClick={() =>
-                        setSelectedRunId(
-                          selectedRunId === run.id ? null : run.id,
-                        )
-                      }
-                      type="button"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono">{run.id.slice(0, 8)}</span>
-                        <RunStatusBadge status={run.status} />
+                  {runs.map((run) => {
+                    const isSelected = selectedRunId === run.id;
+                    const duration = formatRunDuration(
+                      run.startedAt,
+                      run.completedAt,
+                    );
+
+                    return (
+                      <div
+                        className={`overflow-hidden rounded-xl border bg-card/70 transition-colors ${
+                          isSelected
+                            ? "border-primary/40 bg-primary/5 shadow-sm"
+                            : "border-border/70 hover:bg-muted/20"
+                        }`}
+                        key={run.id}
+                      >
+                        <button
+                          aria-expanded={isSelected}
+                          className="w-full px-4 py-3 text-left"
+                          data-testid={
+                            isSelected ? "workflow-selected-run" : undefined
+                          }
+                          onClick={() =>
+                            setSelectedRunId(isSelected ? null : run.id)
+                          }
+                          type="button"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                {isSelected ? (
+                                  <ChevronDown className="h-4 w-4 text-muted-foreground" />
+                                ) : (
+                                  <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                                )}
+                                <span className="truncate font-mono text-xs font-medium">
+                                  {run.id.slice(0, 8)}
+                                </span>
+                                <RunStatusBadge status={run.status} />
+                              </div>
+                              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 pl-6 text-[11px] text-muted-foreground">
+                                <span>
+                                  {new Date(
+                                    run.createdAt * 1000,
+                                  ).toLocaleString()}
+                                </span>
+                                <span>
+                                  {run.executionTrace.length}{" "}
+                                  {run.executionTrace.length === 1
+                                    ? "step"
+                                    : "steps"}
+                                </span>
+                                {duration ? <span>{duration}</span> : null}
+                                {run.currentStep !== null ? (
+                                  <span>
+                                    Current step {run.currentStep + 1}
+                                  </span>
+                                ) : null}
+                              </div>
+                              {run.errorMessage ? (
+                                <p className="mt-2 break-words pl-6 text-xs text-destructive">
+                                  {run.errorMessage}
+                                </p>
+                              ) : null}
+                            </div>
+                          </div>
+                        </button>
+
+                        {isSelected ? (
+                          <div className="border-t border-border/60 bg-background/60 px-4 py-4">
+                            <div className="mb-3 flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
+                              <span>Execution Trace</span>
+                              {approvalsQuery.isFetching ? (
+                                <span className="text-[10px] tracking-[0.12em] text-muted-foreground/80">
+                                  Refreshing approvals...
+                                </span>
+                              ) : null}
+                            </div>
+                            {approvalsQuery.error instanceof Error ? (
+                              <p className="mb-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                                {approvalsQuery.error.message}
+                              </p>
+                            ) : null}
+                            <WorkflowRunTrace
+                              approvals={approvalsQuery.data}
+                              run={run}
+                            />
+                          </div>
+                        ) : null}
                       </div>
-                      <div className="mt-1 text-muted-foreground">
-                        {new Date(run.createdAt * 1000).toLocaleString()}
-                      </div>
-                    </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
-
-            {selectedRun ? (
-              <div>
-                <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  Execution Trace
-                </h4>
-                <WorkflowRunTrace
-                  approvals={approvalsQuery.data}
-                  run={selectedRun}
-                />
-              </div>
-            ) : null}
           </div>
         ) : workflowQuery.isError ? (
           <div className="flex h-32 flex-col items-center justify-center gap-2">
             <p className="text-sm text-red-400">Failed to load workflow</p>
           </div>
         ) : (
-          <div className="flex h-32 items-center justify-center">
-            <p className="text-sm text-muted-foreground">Loading...</p>
+          <div className="space-y-4 p-4">
+            <div>
+              <Skeleton className="mb-2 h-4 w-28" />
+              <Skeleton className="h-40 w-full rounded-xl" />
+            </div>
+            <div>
+              <Skeleton className="mb-2 h-4 w-24" />
+              <div className="space-y-2">
+                <Skeleton className="h-16 w-full rounded-xl" />
+                <Skeleton className="h-16 w-full rounded-xl" />
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -163,8 +265,25 @@ export function WorkflowDetailPanel({
   );
 }
 
+function formatRunDuration(
+  startedAt: number | null,
+  completedAt: number | null,
+) {
+  if (startedAt === null || completedAt === null) return null;
+  const seconds = completedAt - startedAt;
+  if (seconds < 1) return `${Math.round(seconds * 1000)}ms`;
+  return `${seconds.toFixed(1)}s`;
+}
+
+function formatStatusLabel(status: string) {
+  return status.replace(/_/g, " ");
+}
+
 function RunStatusBadge({ status }: { status: string }) {
   const colors: Record<string, string> = {
+    active: "bg-green-500/15 text-green-500",
+    disabled: "bg-muted text-muted-foreground",
+    archived: "bg-amber-500/15 text-amber-500",
     completed: "bg-green-500/15 text-green-500",
     failed: "bg-red-500/15 text-red-500",
     running: "bg-blue-500/15 text-blue-500",
@@ -175,9 +294,9 @@ function RunStatusBadge({ status }: { status: string }) {
 
   return (
     <span
-      className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-medium ${colors[status] ?? colors.pending}`}
+      className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.16em] ${colors[status] ?? colors.pending}`}
     >
-      {status}
+      {formatStatusLabel(status)}
     </span>
   );
 }

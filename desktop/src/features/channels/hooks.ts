@@ -1,10 +1,5 @@
 import * as React from "react";
-import {
-  useMutation,
-  useQuery,
-  useQueryClient,
-  type QueryClient,
-} from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   addChannelMembers,
@@ -26,7 +21,10 @@ import {
   unarchiveChannel,
   updateChannel,
 } from "@/shared/api/tauri";
-import { cleanupChannelAgents } from "@/features/channels/cleanupChannelAgents";
+import {
+  cleanupChannelAgents,
+  cleanupManagedAgentIfOrphaned,
+} from "@/features/channels/cleanupChannelAgents";
 import type {
   AddChannelMembersInput,
   Channel,
@@ -68,68 +66,6 @@ function sortChannels(channels: Channel[]) {
   });
 }
 
-function parseTimestamp(value: string | null | undefined) {
-  if (!value) {
-    return null;
-  }
-
-  const timestamp = Date.parse(value);
-  return Number.isNaN(timestamp) ? null : timestamp;
-}
-
-function isNewerTimestamp(
-  candidate: string | null | undefined,
-  current: string | null | undefined,
-) {
-  const candidateTimestamp = parseTimestamp(candidate);
-  if (candidateTimestamp === null) {
-    return false;
-  }
-
-  const currentTimestamp = parseTimestamp(current);
-  return currentTimestamp === null || candidateTimestamp > currentTimestamp;
-}
-
-export function updateChannelLastMessageAt(
-  queryClient: QueryClient,
-  channelId: string,
-  lastMessageAt: string | null | undefined,
-) {
-  const lastMessageTimestamp = parseTimestamp(lastMessageAt);
-  const normalizedLastMessageAt =
-    lastMessageTimestamp === null
-      ? null
-      : new Date(lastMessageTimestamp).toISOString();
-
-  if (!normalizedLastMessageAt) {
-    return;
-  }
-
-  queryClient.setQueryData<Channel[]>(channelsQueryKey, (current) => {
-    if (!current) {
-      return current;
-    }
-
-    let didUpdate = false;
-    const nextChannels = current.map((channel) => {
-      if (
-        channel.id !== channelId ||
-        !isNewerTimestamp(normalizedLastMessageAt, channel.lastMessageAt)
-      ) {
-        return channel;
-      }
-
-      didUpdate = true;
-      return {
-        ...channel,
-        lastMessageAt: normalizedLastMessageAt,
-      };
-    });
-
-    return didUpdate ? nextChannels : current;
-  });
-}
-
 async function invalidateChannelState(
   queryClient: ReturnType<typeof useQueryClient>,
   channelId: string | null | undefined,
@@ -148,6 +84,25 @@ async function invalidateChannelState(
       queryKey: channelMembersQueryKey(channelId),
     }),
   ]);
+}
+
+function setChannelArchivedState(
+  queryClient: ReturnType<typeof useQueryClient>,
+  channelId: string,
+  archivedAt: string | null,
+) {
+  queryClient.setQueryData<Channel[]>(channelsQueryKey, (current = []) =>
+    sortChannels(
+      current.map((channel) =>
+        channel.id === channelId ? { ...channel, archivedAt } : channel,
+      ),
+    ),
+  );
+
+  queryClient.setQueryData<ChannelDetail | undefined>(
+    channelDetailQueryKey(channelId),
+    (current) => (current ? { ...current, archivedAt } : current),
+  );
 }
 
 export function useChannelsQuery() {
@@ -337,6 +292,13 @@ export function useArchiveChannelMutation(channelId: string | null) {
 
       await archiveChannel(channelId);
     },
+    onSuccess: () => {
+      if (!channelId) {
+        return;
+      }
+
+      setChannelArchivedState(queryClient, channelId, new Date().toISOString());
+    },
     onSettled: async () => {
       await invalidateChannelState(queryClient, channelId);
     },
@@ -353,6 +315,13 @@ export function useUnarchiveChannelMutation(channelId: string | null) {
       }
 
       await unarchiveChannel(channelId);
+    },
+    onSuccess: () => {
+      if (!channelId) {
+        return;
+      }
+
+      setChannelArchivedState(queryClient, channelId, null);
     },
     onSettled: async () => {
       await invalidateChannelState(queryClient, channelId);
@@ -420,6 +389,19 @@ export function useAddChannelMembersMutation(channelId: string | null) {
   });
 }
 
+export async function removeChannelMemberWithManagedAgentCleanup(
+  channelId: string,
+  pubkey: string,
+) {
+  await removeChannelMember(channelId, pubkey);
+
+  try {
+    await cleanupManagedAgentIfOrphaned(pubkey, channelId);
+  } catch (error) {
+    console.warn("Failed to clean up managed agent:", error);
+  }
+}
+
 export function useRemoveChannelMemberMutation(channelId: string | null) {
   const queryClient = useQueryClient();
 
@@ -429,10 +411,14 @@ export function useRemoveChannelMemberMutation(channelId: string | null) {
         throw new Error("No channel selected.");
       }
 
-      await removeChannelMember(channelId, pubkey);
+      await removeChannelMemberWithManagedAgentCleanup(channelId, pubkey);
     },
     onSettled: async () => {
-      await invalidateChannelState(queryClient, channelId);
+      await Promise.all([
+        invalidateChannelState(queryClient, channelId),
+        queryClient.invalidateQueries({ queryKey: ["managed-agents"] }),
+        queryClient.invalidateQueries({ queryKey: ["relay-agents"] }),
+      ]);
     },
   });
 }

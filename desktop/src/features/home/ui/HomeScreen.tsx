@@ -1,0 +1,49 @@
+import type { FeedItem } from "@/shared/api/types";
+import { ChatHeader } from "@/features/chat/ui/ChatHeader";
+import { useHomeFeedQuery } from "@/features/home/hooks";
+import { HomeView } from "@/features/home/ui/HomeView";
+
+type HomeScreenProps = {
+  availableChannelIds: ReadonlySet<string>;
+  currentPubkey?: string;
+  onOpenFeedItem: (item: FeedItem) => void;
+  onOpenPulse: () => void;
+};
+
+export function HomeScreen({
+  availableChannelIds,
+  currentPubkey,
+  onOpenFeedItem,
+  onOpenPulse,
+}: HomeScreenProps) {
+  const homeFeedQuery = useHomeFeedQuery();
+
+  return (
+    <>
+      <ChatHeader
+        description="Personalized activity feed for mentions, reminders, channel activity, and agent work."
+        mode="home"
+        title="Home"
+      />
+
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <HomeView
+          availableChannelIds={availableChannelIds}
+          currentPubkey={currentPubkey}
+          errorMessage={
+            homeFeedQuery.error instanceof Error
+              ? homeFeedQuery.error.message
+              : undefined
+          }
+          feed={homeFeedQuery.data}
+          isLoading={homeFeedQuery.isLoading}
+          onOpenFeedItem={onOpenFeedItem}
+          onOpenPulse={onOpenPulse}
+          onRefresh={() => {
+            void homeFeedQuery.refetch();
+          }}
+        />
+      </div>
+    </>
+  );
+}

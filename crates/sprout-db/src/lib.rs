@@ -216,6 +216,19 @@ impl Db {
         event::query_events(&self.pool, q).await
     }
 
+    /// Fetch the latest replaceable event for a (kind, pubkey) pair.
+    ///
+    /// Uses canonical NIP-16 ordering: `created_at DESC, id ASC`.
+    /// This matches the write path in [`replace_addressable_event`] and handles
+    /// historical duplicate survivors correctly.
+    pub async fn get_latest_global_replaceable(
+        &self,
+        kind: i32,
+        pubkey_bytes: &[u8],
+    ) -> Result<Option<StoredEvent>> {
+        event::get_latest_global_replaceable(&self.pool, kind, pubkey_bytes).await
+    }
+
     /// Fetches a single non-deleted event by its raw ID bytes.
     ///
     /// Returns `None` if the event does not exist or has been soft-deleted.
@@ -298,6 +311,7 @@ impl Db {
         visibility: channel::ChannelVisibility,
         description: Option<&str>,
         created_by: &[u8],
+        ttl_seconds: Option<i32>,
     ) -> Result<channel::ChannelRecord> {
         channel::create_channel(
             &self.pool,
@@ -306,6 +320,7 @@ impl Db {
             visibility,
             description,
             created_by,
+            ttl_seconds,
         )
         .await
     }
@@ -313,6 +328,7 @@ impl Db {
     /// Creates a channel with a client-supplied UUID.
     ///
     /// Returns `(record, true)` if newly created, `(record, false)` if already exists.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_channel_with_id(
         &self,
         channel_id: Uuid,
@@ -321,6 +337,7 @@ impl Db {
         visibility: channel::ChannelVisibility,
         description: Option<&str>,
         created_by: &[u8],
+        ttl_seconds: Option<i32>,
     ) -> Result<(channel::ChannelRecord, bool)> {
         channel::create_channel_with_id(
             &self.pool,
@@ -330,6 +347,7 @@ impl Db {
             visibility,
             description,
             created_by,
+            ttl_seconds,
         )
         .await
     }
@@ -465,6 +483,16 @@ impl Db {
         channel::get_member_role(&self.pool, channel_id, pubkey).await
     }
 
+    /// Bump the TTL deadline for an ephemeral channel after a new message.
+    pub async fn bump_ttl_deadline(&self, channel_id: Uuid) -> Result<()> {
+        channel::bump_ttl_deadline(&self.pool, channel_id).await
+    }
+
+    /// Archive ephemeral channels whose TTL deadline has passed.
+    pub async fn reap_expired_ephemeral_channels(&self) -> Result<Vec<Uuid>> {
+        channel::reap_expired_ephemeral_channels(&self.pool).await
+    }
+
     // ── Users ────────────────────────────────────────────────────────────────
 
     /// Ensure a user record exists (upsert).
@@ -527,6 +555,11 @@ impl Db {
         pubkey: &[u8],
     ) -> Result<Option<(String, Option<Vec<u8>>)>> {
         user::get_agent_channel_policy(&self.pool, pubkey).await
+    }
+
+    /// Check whether `actor_pubkey` is the agent owner of `target_pubkey`.
+    pub async fn is_agent_owner(&self, target_pubkey: &[u8], actor_pubkey: &[u8]) -> Result<bool> {
+        user::is_agent_owner(&self.pool, target_pubkey, actor_pubkey).await
     }
 
     /// Set the channel_add_policy for a user.
@@ -1179,6 +1212,25 @@ impl Db {
         partition::ensure_future_partitions(&self.pool, months_ahead).await
     }
 
+    /// Backfill `d_tag` for existing NIP-33 events (kind 30000–39999) that have `d_tag IS NULL`.
+    ///
+    /// Idempotent — safe to call on every startup. No-ops when all rows are already populated.
+    /// Runs a single UPDATE touching only NIP-33 rows with NULL d_tag.
+    pub async fn backfill_d_tags(&self) -> Result<u64> {
+        let result = sqlx::query(
+            "UPDATE events \
+             SET d_tag = COALESCE( \
+                 (SELECT elem->>1 FROM jsonb_array_elements(tags) AS elem \
+                  WHERE elem->>0 = 'd' LIMIT 1), \
+                 '' \
+             ) \
+             WHERE kind BETWEEN 30000 AND 39999 AND d_tag IS NULL",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     // ── Pubkey Allowlist ─────────────────────────────────────────────────────
 
     /// Check if a pubkey is in the allowlist.
@@ -1267,10 +1319,15 @@ impl Db {
         Ok(result.rows_affected())
     }
 
-    // ── Addressable events ──────────────────────────────────────────────────
+    // ── Replaceable events ─────────────────────────────────────────────────
 
-    /// Replace an addressable event (NIP-33-like): soft-delete any existing
-    /// event with the same (kind, pubkey, channel_id) and insert the new one.
+    /// Atomically replace a replaceable event: NIP-16 kinds (0, 3, 41, 10000–19999)
+    /// and NIP-29 discovery state (39000–39002, called from side_effects.rs).
+    ///
+    /// Keeps only the event with the highest `created_at` per (kind, pubkey, channel_id).
+    /// Same-second ties are broken by lowest event `id` (NIP-16 deterministic ordering).
+    /// Returns `(event, false)` for stale writes and duplicate IDs — callers should
+    /// skip fan-out/dispatch when `was_inserted` is false.
     pub async fn replace_addressable_event(
         &self,
         event: &nostr::Event,
@@ -1278,13 +1335,79 @@ impl Db {
     ) -> Result<(StoredEvent, bool)> {
         let kind_i32 = sprout_core::kind::event_kind_i32(event);
         let pubkey_bytes = event.pubkey.to_bytes();
+        let created_at_secs = event.created_at.as_u64() as i64;
+        let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
+            .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
+
+        // Stable advisory-lock key: hash (kind, pubkey, channel_id) to i64.
+        // Uses FNV-1a for determinism — Rust's DefaultHasher is NOT stable across processes.
+        // Collisions cause extra serialization, not incorrect behavior.
+        let lock_key = {
+            let mut h: u64 = 0xcbf29ce484222325; // FNV offset basis
+            for b in kind_i32.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3); // FNV prime
+            }
+            for b in pubkey_bytes.as_slice() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            if let Some(ch) = channel_id {
+                for b in ch.as_bytes() {
+                    h ^= *b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+            h as i64
+        };
+
         let mut tx = self.pool.begin().await?;
 
-        // Soft-delete existing events with the same (kind, pubkey, channel_id).
-        // The idx_events_addressable index supports this lookup efficiently.
+        // Serialize all writers for the same (kind, pubkey, channel_id) tuple.
+        // Advisory lock is transaction-scoped — released on commit/rollback.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await?;
+
+        // Check for the newest existing event. ORDER BY + LIMIT 1 is defensive against
+        // historical data where prior bugs may have left multiple live rows.
+        let existing: Option<(chrono::DateTime<chrono::Utc>, Vec<u8>)> = sqlx::query_as(
+            "SELECT created_at, id FROM events \
+             WHERE kind = $1 AND pubkey = $2 \
+             AND channel_id IS NOT DISTINCT FROM $3 \
+             AND deleted_at IS NULL \
+             ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(kind_i32)
+        .bind(pubkey_bytes.as_slice())
+        .bind(channel_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        // Stale-write protection: reject if incoming is not newer.
+        // NIP-16: created_at is second-resolution. On same-second tie, lowest
+        // event id (lexicographic) wins — deterministic across relays.
+        let incoming_id = event.id.as_bytes().as_slice();
+        if let Some((existing_ts, existing_id)) = existing {
+            let dominated = created_at < existing_ts
+                || (created_at == existing_ts && incoming_id >= existing_id.as_slice());
+            if dominated {
+                tx.rollback().await?;
+                let received_at = chrono::Utc::now();
+                return Ok((
+                    StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                    false,
+                ));
+            }
+        }
+
+        // Soft-delete the old event (if any). IS NOT DISTINCT FROM for NULL safety.
         sqlx::query(
             "UPDATE events SET deleted_at = NOW() \
-             WHERE kind = $1 AND pubkey = $2 AND channel_id = $3 AND deleted_at IS NULL",
+             WHERE kind = $1 AND pubkey = $2 \
+             AND channel_id IS NOT DISTINCT FROM $3 \
+             AND deleted_at IS NULL",
         )
         .bind(kind_i32)
         .bind(pubkey_bytes.as_slice())
@@ -1292,11 +1415,191 @@ impl Db {
         .execute(&mut *tx)
         .await?;
 
+        // Insert the new event inside the same transaction.
+        let sig_bytes = event.sig.serialize();
+        let tags_json = serde_json::to_value(&event.tags)?;
+        let received_at = chrono::Utc::now();
+        let d_tag = crate::event::extract_d_tag(event);
+
+        let insert_result = sqlx::query(
+            "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(event.id.as_bytes().as_slice())
+        .bind(pubkey_bytes.as_slice())
+        .bind(created_at)
+        .bind(kind_i32)
+        .bind(&tags_json)
+        .bind(&event.content)
+        .bind(sig_bytes.as_slice())
+        .bind(received_at)
+        .bind(channel_id)
+        .bind(d_tag.as_deref())
+        .execute(&mut *tx)
+        .await?;
+
+        let was_inserted = insert_result.rows_affected() > 0;
+        if !was_inserted {
+            // ON CONFLICT fired — the event ID already exists. Rollback the
+            // soft-delete so we don't lose the previous replaceable event.
+            tx.rollback().await?;
+            return Ok((
+                StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                false,
+            ));
+        }
+
         tx.commit().await?;
 
-        // Insert the new event (outside the tx — uses the standard path with
-        // dedup via ON CONFLICT DO NOTHING).
-        self.insert_event(event, channel_id).await
+        // Mentions are a denormalized index — safe outside the transaction.
+        // insert_event() normally handles this, but we inlined the INSERT above.
+        if let Err(e) = crate::insert_mentions(&self.pool, event, channel_id).await {
+            tracing::warn!(event_id = %event.id, "Failed to insert mentions: {e}");
+        }
+
+        Ok((
+            StoredEvent::with_received_at(event.clone(), received_at, channel_id, true),
+            true,
+        ))
+    }
+
+    /// Atomically replace a NIP-33 parameterized replaceable event (kind 30000–39999).
+    ///
+    /// Keeps only the event with the highest `created_at` per `(kind, pubkey, d_tag)`.
+    /// Same-second ties are broken by lowest event `id` (deterministic ordering).
+    /// The entire check → soft-delete → insert runs in a single transaction with
+    /// an advisory lock to prevent concurrent-insert races.
+    ///
+    /// **Channel policy:** NIP-33 replacement keys on `(kind, pubkey, d_tag)` globally —
+    /// `channel_id` is NOT part of the replacement key. This matches the Nostr spec:
+    /// an author's parameterized replaceable event is a single global resource identified
+    /// by its d-tag, regardless of which channel it was submitted to. The `channel_id`
+    /// parameter is stored on the new row for query scoping but does not affect replacement.
+    ///
+    /// Note: `replace_addressable_event()` keys on `channel_id` because it serves
+    /// relay-signed NIP-29 group metadata (kind 39000–39002) where the relay is the
+    /// author and channel_id distinguishes groups. User-submitted NIP-33 events use
+    /// this function instead, where the author's pubkey + d-tag is the natural key.
+    pub async fn replace_parameterized_event(
+        &self,
+        event: &nostr::Event,
+        d_tag: &str,
+        channel_id: Option<Uuid>,
+    ) -> Result<(StoredEvent, bool)> {
+        let kind_i32 = sprout_core::kind::event_kind_i32(event);
+        let pubkey_bytes = event.pubkey.to_bytes();
+        let created_at_secs = event.created_at.as_u64() as i64;
+        let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
+            .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
+
+        // Stable advisory-lock key: FNV-1a over (kind, pubkey, d_tag).
+        // Same algorithm as replace_addressable_event — deterministic across processes.
+        let lock_key = {
+            let mut h: u64 = 0xcbf29ce484222325; // FNV offset basis
+            for b in kind_i32.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            for b in pubkey_bytes.as_slice() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            for b in d_tag.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h as i64
+        };
+
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await?;
+
+        // Check for existing event with same (kind, pubkey, d_tag).
+        let existing: Option<(chrono::DateTime<chrono::Utc>, Vec<u8>)> = sqlx::query_as(
+            "SELECT created_at, id FROM events \
+             WHERE kind = $1 AND pubkey = $2 AND d_tag = $3 AND deleted_at IS NULL \
+             ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(kind_i32)
+        .bind(pubkey_bytes.as_slice())
+        .bind(d_tag)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        // Stale-write protection: reject if incoming is not newer.
+        let incoming_id = event.id.as_bytes().as_slice();
+        if let Some((existing_ts, existing_id)) = existing {
+            let dominated = created_at < existing_ts
+                || (created_at == existing_ts && incoming_id >= existing_id.as_slice());
+            if dominated {
+                tx.rollback().await?;
+                let received_at = chrono::Utc::now();
+                return Ok((
+                    StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                    false,
+                ));
+            }
+
+            // Soft-delete the older event(s).
+            sqlx::query(
+                "UPDATE events SET deleted_at = NOW() \
+                 WHERE kind = $1 AND pubkey = $2 AND d_tag = $3 AND deleted_at IS NULL",
+            )
+            .bind(kind_i32)
+            .bind(pubkey_bytes.as_slice())
+            .bind(d_tag)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        // Insert the new event inside the transaction.
+        let sig_bytes = event.sig.serialize();
+        let tags_json = serde_json::to_value(&event.tags)?;
+        let received_at = chrono::Utc::now();
+
+        let insert_result = sqlx::query(
+            "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(event.id.as_bytes().as_slice())
+        .bind(pubkey_bytes.as_slice())
+        .bind(created_at)
+        .bind(kind_i32)
+        .bind(&tags_json)
+        .bind(&event.content)
+        .bind(sig_bytes.as_slice())
+        .bind(received_at)
+        .bind(channel_id)
+        .bind(d_tag)
+        .execute(&mut *tx)
+        .await?;
+
+        let was_inserted = insert_result.rows_affected() > 0;
+        if !was_inserted {
+            tx.rollback().await?;
+            return Ok((
+                StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+                false,
+            ));
+        }
+
+        tx.commit().await?;
+
+        // Mentions are a denormalized index — safe outside the transaction.
+        if let Err(e) = crate::insert_mentions(&self.pool, event, channel_id).await {
+            tracing::warn!(event_id = %event.id, "Failed to insert mentions: {e}");
+        }
+
+        Ok((
+            StoredEvent::with_received_at(event.clone(), received_at, channel_id, true),
+            true,
+        ))
     }
 }
 

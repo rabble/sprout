@@ -7,8 +7,12 @@
 // Standard NIP kinds
 /// NIP-01: User profile metadata.
 pub const KIND_PROFILE: u32 = 0;
+/// NIP-01: Short text note.
+pub const KIND_TEXT_NOTE: u32 = 1;
 /// NIP-02: Contact list / follow list.
 pub const KIND_CONTACT_LIST: u32 = 3;
+/// NIP-01: Channel metadata (replaceable). Not used by Sprout today.
+pub const KIND_CHANNEL_METADATA: u32 = 41;
 /// NIP-09: Event deletion request.
 pub const KIND_DELETION: u32 = 5;
 /// NIP-25: Content is emoji char or `+`/`-`.
@@ -17,6 +21,10 @@ pub const KIND_REACTION: u32 = 7;
 pub const KIND_GIFT_WRAP: u32 = 1059;
 /// NIP-94: File metadata attachment.
 pub const KIND_FILE_METADATA: u32 = 1063;
+/// NIP-23: Long-form content (articles, blog posts, RFCs).
+/// Parameterized replaceable (NIP-33, 30000–39999 range) — keyed by `(pubkey, kind, d_tag)`.
+/// Stored globally (channel_id = NULL); author-owned, not channel-scoped.
+pub const KIND_LONG_FORM: u32 = 30023;
 /// NIP-42 auth event — never stored (carries bearer tokens).
 pub const KIND_AUTH: u32 = 22242;
 
@@ -58,6 +66,11 @@ pub const KIND_NIP29_GROUP_MEMBERS: u32 = 39002;
 /// NIP-29: Addressable group roles definition.
 pub const KIND_NIP29_GROUP_ROLES: u32 = 39003;
 
+/// Lower bound of the NIP-33 parameterized replaceable range (30000–39999).
+pub const PARAM_REPLACEABLE_KIND_MIN: u32 = 30000;
+/// Upper bound of the NIP-33 parameterized replaceable range (30000–39999).
+pub const PARAM_REPLACEABLE_KIND_MAX: u32 = 39999;
+
 /// Lower bound of the ephemeral event range (20000–29999). Never stored.
 pub const EPHEMERAL_KIND_MIN: u32 = 20000;
 /// Upper bound of the ephemeral event range (20000–29999). Never stored.
@@ -66,6 +79,8 @@ pub const EPHEMERAL_KIND_MAX: u32 = 29999;
 // Ephemeral events (20000–29999) — Redis pub/sub only, never stored.
 /// Ephemeral: user presence update (online/away/offline).
 pub const KIND_PRESENCE_UPDATE: u32 = 20001;
+/// NIP-AB: Device pairing event. Ephemeral — relay may discard after delivery.
+pub const KIND_PAIRING: u32 = 24134;
 /// Ephemeral: typing indicator for a channel.
 pub const KIND_TYPING_INDICATOR: u32 = 20002;
 
@@ -206,6 +221,8 @@ pub const KIND_HUDDLE_ENDED: u32 = 48103;
 pub const KIND_HUDDLE_TRACK_PUBLISHED: u32 = 48104;
 /// A huddle recording became available.
 pub const KIND_HUDDLE_RECORDING_AVAILABLE: u32 = 48105;
+/// Huddle channel guidelines/rules document.
+pub const KIND_HUDDLE_GUIDELINES: u32 = 48106;
 
 // Media (49000–49999)
 /// Internal kind for media upload audit entries. Not a relay event kind.
@@ -214,7 +231,9 @@ pub const KIND_MEDIA_UPLOAD: u32 = 49001;
 /// All registered kind constants — used for duplicate detection and iteration.
 pub const ALL_KINDS: &[u32] = &[
     KIND_PROFILE,
+    KIND_TEXT_NOTE,
     KIND_CONTACT_LIST,
+    KIND_CHANNEL_METADATA,
     KIND_DELETION,
     KIND_REACTION,
     KIND_GIFT_WRAP,
@@ -237,6 +256,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_NIP29_GROUP_ROLES,
     KIND_PRESENCE_UPDATE,
     KIND_TYPING_INDICATOR,
+    KIND_PAIRING,
     KIND_STREAM_MESSAGE,
     KIND_STREAM_MESSAGE_V2,
     KIND_STREAM_MESSAGE_EDIT,
@@ -265,6 +285,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_SUBSCRIPTION_RESUMED,
     KIND_MEMBER_ADDED_NOTIFICATION,
     KIND_MEMBER_REMOVED_NOTIFICATION,
+    KIND_LONG_FORM,
     KIND_FORUM_POST,
     KIND_FORUM_VOTE,
     KIND_FORUM_COMMENT,
@@ -300,6 +321,20 @@ pub const fn is_ephemeral(kind: u32) -> bool {
     kind >= EPHEMERAL_KIND_MIN && kind <= EPHEMERAL_KIND_MAX
 }
 
+/// Returns `true` if `kind` is replaceable (NIP-01: kinds 0, 3, 41, 10000–19999).
+/// NIP-33 parameterized-replaceable kinds (30000–39999) use a different replacement
+/// key (includes `d`-tag) and are handled separately via `replace_parameterized_event`.
+pub const fn is_replaceable(kind: u32) -> bool {
+    matches!(kind, 0 | 3 | KIND_CHANNEL_METADATA | 10000..=19999)
+}
+
+/// Returns `true` if `kind` is in the NIP-33 parameterized replaceable range (30000–39999).
+///
+/// These events are keyed by `(pubkey, kind, d_tag)` — the latest `created_at` wins.
+pub const fn is_parameterized_replaceable(kind: u32) -> bool {
+    kind >= PARAM_REPLACEABLE_KIND_MIN && kind <= PARAM_REPLACEABLE_KIND_MAX
+}
+
 /// Returns `true` if `kind` is a workflow execution event (46001–46012).
 /// These must not trigger workflows (prevents infinite loops).
 pub const fn is_workflow_execution_kind(kind: u32) -> bool {
@@ -333,6 +368,26 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for &k in ALL_KINDS {
             assert!(seen.insert(k), "duplicate kind value: {k}");
+        }
+    }
+
+    #[test]
+    fn parameterized_replaceable_range() {
+        assert!(!is_parameterized_replaceable(29999));
+        assert!(is_parameterized_replaceable(30000));
+        assert!(is_parameterized_replaceable(30023)); // NIP-23 long-form
+        assert!(is_parameterized_replaceable(39000)); // NIP-29 group metadata
+        assert!(is_parameterized_replaceable(39999));
+        assert!(!is_parameterized_replaceable(40000));
+    }
+
+    #[test]
+    fn replaceable_and_parameterized_are_disjoint() {
+        for kind in 0..=65535u32 {
+            assert!(
+                !(is_replaceable(kind) && is_parameterized_replaceable(kind)),
+                "kind {kind} is both replaceable and parameterized replaceable"
+            );
         }
     }
 }

@@ -1,22 +1,23 @@
 import { expect, test, type Browser } from "@playwright/test";
 
 import { installRelayBridge, TEST_IDENTITIES } from "../helpers/bridge";
+import { openSettings } from "../helpers/settings";
 import { assertRelaySeeded } from "../helpers/seed";
+
+const isCi = Boolean(process.env.CI);
+const relaySeedHookTimeoutMs = isCi ? 90_000 : 30_000;
 
 async function createStream(
   page: import("@playwright/test").Page,
   channelName: string,
   description?: string,
 ) {
-  await page.getByRole("button", { name: "Create a stream" }).click();
-  await page.getByTestId("create-stream-name").fill(channelName);
+  await page.getByRole("button", { name: "Create a channel" }).click();
+  await page.getByTestId("create-channel-name").fill(channelName);
   if (description !== undefined) {
-    await page.getByTestId("create-stream-description").fill(description);
+    await page.getByTestId("create-channel-description").fill(description);
   }
-  await page
-    .getByTestId("create-stream-form")
-    .getByRole("button", { name: "Create" })
-    .click();
+  await page.getByTestId("create-channel-submit").click();
 
   await expect(page.getByTestId("stream-list")).toContainText(channelName);
   await expect(page.getByTestId("chat-title")).toHaveText(channelName);
@@ -35,9 +36,7 @@ async function closeChannelManagement(page: import("@playwright/test").Page) {
 async function enableDesktopNotifications(
   page: import("@playwright/test").Page,
 ) {
-  await page.getByTestId("open-settings").click();
-  await expect(page.getByTestId("settings-view")).toBeVisible();
-  await page.getByTestId("settings-nav-notifications").click();
+  await openSettings(page, "notifications");
   await expect(page.getByTestId("settings-notifications")).toBeVisible();
   await page.getByTestId("notifications-desktop-toggle").click();
   await expect(page.getByTestId("notifications-desktop-state")).toContainText(
@@ -157,6 +156,7 @@ async function getLoggedNotificationCount(
 }
 
 test.beforeAll(async () => {
+  test.setTimeout(relaySeedHookTimeoutMs);
   await assertRelaySeeded();
 });
 
@@ -165,12 +165,9 @@ test("create channel and verify in sidebar", async ({ page }) => {
 
   await installRelayBridge(page, "tyler");
   await page.goto("/");
-  await page.getByRole("button", { name: "Create a stream" }).click();
-  await page.getByTestId("create-stream-name").fill(channelName);
-  await page
-    .getByTestId("create-stream-form")
-    .getByRole("button", { name: "Create" })
-    .click();
+  await page.getByRole("button", { name: "Create a channel" }).click();
+  await page.getByTestId("create-channel-name").fill(channelName);
+  await page.getByTestId("create-channel-submit").click();
 
   await expect(page.getByTestId("stream-list")).toContainText(channelName);
   await expect(page.getByTestId("chat-title")).toHaveText(channelName);
@@ -192,12 +189,9 @@ test("two users see the same channel", async ({
     await installRelayBridge(pageTwo, "alice");
 
     await pageOne.goto("/");
-    await pageOne.getByRole("button", { name: "Create a stream" }).click();
-    await pageOne.getByTestId("create-stream-name").fill(channelName);
-    await pageOne
-      .getByTestId("create-stream-form")
-      .getByRole("button", { name: "Create" })
-      .click();
+    await pageOne.getByRole("button", { name: "Create a channel" }).click();
+    await pageOne.getByTestId("create-channel-name").fill(channelName);
+    await pageOne.getByTestId("create-channel-submit").click();
     await expect(pageOne.getByTestId("stream-list")).toContainText(channelName);
 
     await pageTwo.goto("/");
@@ -425,21 +419,15 @@ test("multiple channels independent", async ({ page }) => {
   await page.goto("/");
 
   // Create channel A
-  await page.getByRole("button", { name: "Create a stream" }).click();
-  await page.getByTestId("create-stream-name").fill(channelA);
-  await page
-    .getByTestId("create-stream-form")
-    .getByRole("button", { name: "Create" })
-    .click();
+  await page.getByRole("button", { name: "Create a channel" }).click();
+  await page.getByTestId("create-channel-name").fill(channelA);
+  await page.getByTestId("create-channel-submit").click();
   await expect(page.getByTestId("chat-title")).toHaveText(channelA);
 
   // Create channel B
-  await page.getByRole("button", { name: "Create a stream" }).click();
-  await page.getByTestId("create-stream-name").fill(channelB);
-  await page
-    .getByTestId("create-stream-form")
-    .getByRole("button", { name: "Create" })
-    .click();
+  await page.getByRole("button", { name: "Create a channel" }).click();
+  await page.getByTestId("create-channel-name").fill(channelB);
+  await page.getByTestId("create-channel-submit").click();
   await expect(page.getByTestId("chat-title")).toHaveText(channelB);
 
   // Navigate to channel A and send a message
@@ -543,19 +531,37 @@ test("manage sheet archive and unarchive survives a reload through the relay", a
   await expect(page.getByTestId("channel-management-unarchive")).toBeVisible();
   await closeChannelManagement(page);
 
-  await expect(page.getByTestId("message-input")).toBeDisabled();
+  await expect(page.getByTestId("stream-list")).not.toContainText(channelName);
+  await expect(page.getByTestId("message-input")).toHaveAttribute(
+    "contenteditable",
+    "false",
+  );
   await expect(page.getByTestId("send-message")).toBeDisabled();
 
   await page.reload();
 
-  await page.getByTestId(`channel-${channelName}`).click();
+  await expect(page.getByTestId("stream-list")).not.toContainText(channelName);
+  await page.getByTestId("browse-channels").click();
+  await expect(page.getByTestId("channel-browser-dialog")).toBeVisible();
+  await expect(page.getByTestId(`browse-channel-${channelName}`)).toContainText(
+    "archived",
+  );
+  await page.getByTestId(`browse-channel-${channelName}`).click();
+  await expect(page.getByTestId("channel-browser-dialog")).not.toBeVisible();
   await expect(page.getByTestId("chat-title")).toHaveText(channelName);
-  await expect(page.getByTestId("message-input")).toBeDisabled();
+  await expect(page.getByTestId("message-input")).toHaveAttribute(
+    "contenteditable",
+    "false",
+  );
 
   await openChannelManagement(page);
   await page.getByTestId("channel-management-unarchive").click();
   await expect(page.getByTestId("channel-management-archive")).toBeVisible();
   await closeChannelManagement(page);
 
-  await expect(page.getByTestId("message-input")).toBeEnabled();
+  await expect(page.getByTestId("stream-list")).toContainText(channelName);
+  await expect(page.getByTestId("message-input")).toHaveAttribute(
+    "contenteditable",
+    "true",
+  );
 });

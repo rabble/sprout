@@ -1,7 +1,11 @@
 use nostr::{EventBuilder, JsonUtil, Kind, Tag, ToBech32};
 use tauri::State;
 
-use crate::{app_state::AppState, models::IdentityInfo, relay::relay_ws_url};
+use crate::{
+    app_state::AppState,
+    models::IdentityInfo,
+    relay::{relay_api_base_url, relay_ws_url},
+};
 
 #[tauri::command]
 pub fn get_identity(state: State<'_, AppState>) -> Result<IdentityInfo, String> {
@@ -29,6 +33,11 @@ pub fn get_relay_ws_url() -> String {
 }
 
 #[tauri::command]
+pub fn get_relay_http_url() -> String {
+    relay_api_base_url()
+}
+
+#[tauri::command]
 pub fn sign_event(
     kind: u16,
     content: String,
@@ -48,6 +57,14 @@ pub fn sign_event(
         .map_err(|error| format!("sign failed: {error}"))?;
 
     Ok(event.as_json())
+}
+
+#[tauri::command]
+pub fn get_nsec(state: State<'_, AppState>) -> Result<String, String> {
+    let keys = state.keys.lock().map_err(|error| error.to_string())?;
+    keys.secret_key()
+        .to_bech32()
+        .map_err(|error| format!("encode nsec: {error}"))
 }
 
 #[tauri::command]

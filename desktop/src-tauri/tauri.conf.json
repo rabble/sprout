@@ -23,21 +23,18 @@
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "dragDropEnabled": false,
-        "trafficLightPosition": { "x": 12, "y": 22 }
+        "trafficLightPosition": { "x": 12, "y": 22 },
+        "backgroundThrottling": "disabled"
       }
     ],
     "security": {
       "csp": null
     }
   },
-  "plugins": {
-    "updater": {
-      "endpoints": []
-    }
-  },
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": ["binaries/sprout-acp", "binaries/sprout-mcp-server"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -46,7 +43,8 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "infoPlist": "Info.plist"
+      "infoPlist": "Info.plist",
+      "entitlements": "Entitlements.plist"
     }
   }
 }

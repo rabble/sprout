@@ -6,18 +6,21 @@ export type MentionSuggestion = {
   pubkey: string;
   displayName: string;
   role?: string | null;
+  personaName?: string | null;
 };
 
 type MentionAutocompleteProps = {
   suggestions: MentionSuggestion[];
   selectedIndex: number;
   onSelect: (suggestion: MentionSuggestion) => void;
+  position?: "above" | "below";
 };
 
 export const MentionAutocomplete = React.memo(function MentionAutocomplete({
   suggestions,
   selectedIndex,
   onSelect,
+  position = "above",
 }: MentionAutocompleteProps) {
   const listRef = React.useRef<HTMLDivElement>(null);
 
@@ -33,7 +36,12 @@ export const MentionAutocomplete = React.memo(function MentionAutocomplete({
   }
 
   return (
-    <div className="absolute bottom-full left-0 right-0 z-50 mb-1 px-3 sm:px-4">
+    <div
+      className={cn(
+        "absolute left-0 right-0 z-50 px-3 sm:px-4",
+        position === "below" ? "top-full mt-1" : "bottom-full mb-1",
+      )}
+    >
       <div
         className="max-h-48 overflow-y-auto rounded-xl border bg-popover p-1 shadow-lg"
         ref={listRef}
@@ -57,7 +65,11 @@ export const MentionAutocomplete = React.memo(function MentionAutocomplete({
             <span className="truncate font-medium">
               {suggestion.displayName}
             </span>
-            {suggestion.role ? (
+            {suggestion.personaName ? (
+              <span className="text-xs text-muted-foreground">
+                ({suggestion.personaName})
+              </span>
+            ) : suggestion.role ? (
               <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
                 {suggestion.role}
               </span>

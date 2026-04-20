@@ -1,20 +1,33 @@
 import * as React from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
+import * as DialogPrimitive from "@radix-ui/react-dialog";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 
+import { useAppNavigation } from "@/app/navigation/useAppNavigation";
+import type { Channel } from "@/shared/api/types";
+import { useChannelNavigation } from "@/shared/context/ChannelNavigationContext";
 import { cn } from "@/shared/lib/cn";
 import { rewriteRelayUrl } from "@/shared/lib/mediaUrl";
+import rehypeImageGallery from "@/shared/lib/rehypeImageGallery";
 import remarkChannelLinks from "@/shared/lib/remarkChannelLinks";
 import remarkMentions from "@/shared/lib/remarkMentions";
-import { useChannelNavigation } from "@/shared/context/ChannelNavigationContext";
-import type { Channel } from "@/shared/api/types";
+
+import {
+  classifyChildren,
+  hasBlockMedia,
+  isImageOnlyParagraph,
+  shallowArrayEqual,
+} from "./markdownUtils";
+
+type ImetaLookup = Map<string, { image?: string; thumb?: string }>;
 
 type MarkdownProps = {
   channelNames?: string[];
   className?: string;
   compact?: boolean;
   content: string;
+  imetaByUrl?: ImetaLookup;
   mentionNames?: string[];
   tight?: boolean;
 };
@@ -25,6 +38,7 @@ function createMarkdownComponents(
   variant: MarkdownVariant,
   channels: Channel[],
   onOpenChannel: (channelId: string) => void,
+  imetaByUrl?: ImetaLookup,
 ): Components {
   const paragraphClassName =
     variant === "tight"
@@ -104,18 +118,114 @@ function createMarkdownComponents(
       <h3 className="font-semibold tracking-tight">{children}</h3>
     ),
     hr: () => <hr className="border-border/80" />,
-    img: ({ alt, src }) => (
-      <img
-        alt={alt}
-        className="max-h-96 rounded-2xl border border-border/70 object-cover"
-        src={src ? rewriteRelayUrl(src) : src}
-      />
-    ),
+    img: ({ alt, src }) => {
+      const resolvedSrc = src ? rewriteRelayUrl(src) : src;
+      if (resolvedSrc?.endsWith(".mp4")) {
+        // Look up poster frame from imeta tags (NIP-71 `image` field).
+        // Fall back to `thumb` for compatibility with older events.
+        const entry = src ? imetaByUrl?.get(src) : undefined;
+        const posterUrl = entry?.image ?? entry?.thumb;
+        const resolvedPoster = posterUrl
+          ? rewriteRelayUrl(posterUrl)
+          : undefined;
+        return (
+          <div className="mt-3 flex max-w-sm items-center justify-center overflow-hidden rounded-2xl border border-border/70 bg-muted/40">
+            {/* biome-ignore lint/a11y/useMediaCaption: user-uploaded video, no captions available */}
+            <video
+              controls
+              preload="metadata"
+              poster={resolvedPoster}
+              className="max-h-64 max-w-full object-contain"
+              src={resolvedSrc}
+            />
+          </div>
+        );
+      }
+      return (
+        <DialogPrimitive.Root>
+          <DialogPrimitive.Trigger asChild>
+            <div className="mt-3 flex max-w-sm cursor-pointer items-center justify-center overflow-hidden rounded-2xl border border-border/70 bg-muted/40 transition-opacity hover:opacity-90">
+              <img
+                alt={alt}
+                className="max-h-64 max-w-full object-contain"
+                src={resolvedSrc}
+              />
+            </div>
+          </DialogPrimitive.Trigger>
+          <DialogPrimitive.Portal>
+            <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/80 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
+            <DialogPrimitive.Content
+              className="fixed inset-0 z-50 flex items-center justify-center p-8"
+              // Let clicks on the backdrop (the content container itself) close the lightbox
+              onPointerDownOutside={(e) => e.preventDefault()}
+              onInteractOutside={(e) => e.preventDefault()}
+            >
+              <DialogPrimitive.Title className="sr-only">
+                {alt || "Image preview"}
+              </DialogPrimitive.Title>
+              <DialogPrimitive.Description className="sr-only">
+                Full-size image preview. Press Escape or click outside the image
+                to close.
+              </DialogPrimitive.Description>
+              {/* Close region: clicking anywhere except the image closes the dialog */}
+              <DialogPrimitive.Close
+                className="absolute inset-0 cursor-default"
+                aria-label="Close lightbox"
+              />
+              <img
+                alt={alt}
+                className="relative max-h-[90vh] max-w-[90vw] rounded-lg object-contain"
+                src={resolvedSrc}
+              />
+              <DialogPrimitive.Close className="absolute right-4 top-4 rounded-full bg-black/50 p-2 text-white/80 transition-colors hover:bg-black/70 hover:text-white focus:outline-none focus:ring-2 focus:ring-white/30">
+                <svg
+                  aria-hidden="true"
+                  xmlns="http://www.w3.org/2000/svg"
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+                <span className="sr-only">Close</span>
+              </DialogPrimitive.Close>
+            </DialogPrimitive.Content>
+          </DialogPrimitive.Portal>
+        </DialogPrimitive.Root>
+      );
+    },
     li: ({ children }) => <li className={listItemClassName}>{children}</li>,
     ol: ({ children }) => (
       <ol className={cn("list-decimal", listClassName)}>{children}</ol>
     ),
-    p: ({ children }) => <p className={paragraphClassName}>{children}</p>,
+    p: ({ children }) => {
+      // Detect image-only paragraphs (images + <br> from remarkBreaks).
+      // Multi-image: render as a 2-column grid gallery.
+      // Single media: render as a plain <div> to avoid invalid <p><div> nesting
+      // (the img component returns block-level wrappers for lightbox/video).
+      const childArray = React.Children.toArray(children);
+      const { imageChildren } = classifyChildren(childArray);
+
+      if (isImageOnlyParagraph(childArray)) {
+        return (
+          <div className="mt-3 grid max-w-lg grid-cols-2 gap-1.5 [&_br]:hidden [&_div]:mt-0 [&_div]:max-w-none">
+            {imageChildren}
+          </div>
+        );
+      }
+
+      if (hasBlockMedia(childArray)) {
+        return <div>{children}</div>;
+      }
+
+      return <p className={paragraphClassName}>{children}</p>;
+    },
     pre: ({ children }) => (
       <pre className="overflow-x-auto rounded-2xl border border-border/70 bg-muted/60 px-4 py-3 shadow-sm">
         {children}
@@ -145,7 +255,10 @@ function createMarkdownComponents(
       <ul className={cn("list-disc", listClassName)}>{children}</ul>
     ),
     mention: ({ children }: { children?: React.ReactNode }) => (
-      <span className="rounded-md bg-primary/15 px-1 py-0.5 text-sm font-medium text-primary">
+      <span
+        data-mention=""
+        className="rounded-md bg-primary/15 px-1 py-0.5 text-sm font-semibold text-primary"
+      >
         {children}
       </span>
     ),
@@ -162,6 +275,7 @@ function createMarkdownComponents(
         return (
           <button
             type="button"
+            data-channel-link=""
             aria-label={`Open channel ${channelName}`}
             className="rounded-md bg-primary/15 px-1 py-0.5 text-sm font-medium text-primary cursor-pointer hover:bg-primary/25 transition-colors"
             onClick={() => {
@@ -174,7 +288,10 @@ function createMarkdownComponents(
       }
 
       return (
-        <span className="rounded-md bg-primary/15 px-1 py-0.5 text-sm font-medium text-primary">
+        <span
+          data-channel-link=""
+          className="rounded-md bg-primary/15 px-1 py-0.5 text-sm text-primary"
+        >
           {children}
         </span>
       );
@@ -182,21 +299,12 @@ function createMarkdownComponents(
   } as Components;
 }
 
-function shallowArrayEqual(a?: string[], b?: string[]): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
 function MarkdownInner({
   channelNames,
   className,
   compact = false,
   content,
+  imetaByUrl,
   mentionNames,
   tight = false,
 }: MarkdownProps) {
@@ -205,11 +313,20 @@ function MarkdownInner({
     : compact
       ? "compact"
       : "default";
-  const { channels, onOpenChannel } = useChannelNavigation();
+  const { channels } = useChannelNavigation();
+  const { goChannel } = useAppNavigation();
 
   const components = React.useMemo(
-    () => createMarkdownComponents(variant, channels, onOpenChannel),
-    [variant, channels, onOpenChannel],
+    () =>
+      createMarkdownComponents(
+        variant,
+        channels,
+        (channelId) => {
+          void goChannel(channelId);
+        },
+        imetaByUrl,
+      ),
+    [goChannel, variant, channels, imetaByUrl],
   );
 
   // biome-ignore lint/suspicious/noExplicitAny: PluggableList type not directly importable
@@ -222,6 +339,9 @@ function MarkdownInner({
     ],
     [mentionNames, channelNames],
   );
+
+  // biome-ignore lint/suspicious/noExplicitAny: PluggableList type not directly importable
+  const rehypePlugins = React.useMemo<any[]>(() => [rehypeImageGallery], []);
 
   let processedContent = content;
 
@@ -244,7 +364,11 @@ function MarkdownInner({
         className,
       )}
     >
-      <ReactMarkdown components={components} remarkPlugins={remarkPlugins}>
+      <ReactMarkdown
+        components={components}
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+      >
         {processedContent}
       </ReactMarkdown>
     </div>
@@ -259,7 +383,8 @@ export const Markdown = React.memo(
     prev.compact === next.compact &&
     prev.tight === next.tight &&
     shallowArrayEqual(prev.mentionNames, next.mentionNames) &&
-    shallowArrayEqual(prev.channelNames, next.channelNames),
+    shallowArrayEqual(prev.channelNames, next.channelNames) &&
+    prev.imetaByUrl === next.imetaByUrl,
 );
 
 Markdown.displayName = "Markdown";

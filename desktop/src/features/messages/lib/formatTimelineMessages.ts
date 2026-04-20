@@ -1,4 +1,4 @@
-import type { Channel, RelayEvent } from "@/shared/api/types";
+import type { Channel, ChannelMember, RelayEvent } from "@/shared/api/types";
 
 import type {
   TimelineMessage,
@@ -10,9 +10,16 @@ import {
   type UserProfileLookup,
 } from "@/features/profile/lib/identity";
 import {
+  KIND_JOB_ACCEPTED,
+  KIND_JOB_CANCEL,
+  KIND_JOB_ERROR,
+  KIND_JOB_PROGRESS,
+  KIND_JOB_REQUEST,
+  KIND_JOB_RESULT,
   KIND_DELETION,
   KIND_REACTION,
   KIND_STREAM_MESSAGE,
+  KIND_STREAM_MESSAGE_V2,
   KIND_STREAM_MESSAGE_EDIT,
   KIND_STREAM_MESSAGE_DIFF,
   KIND_SYSTEM_MESSAGE,
@@ -25,8 +32,15 @@ const HEX_RE = /^[0-9a-f]+$/i;
 function isTimelineContentEvent(event: RelayEvent) {
   return (
     event.kind === KIND_STREAM_MESSAGE ||
+    event.kind === KIND_STREAM_MESSAGE_V2 ||
     event.kind === KIND_STREAM_MESSAGE_DIFF ||
-    event.kind === KIND_SYSTEM_MESSAGE
+    event.kind === KIND_SYSTEM_MESSAGE ||
+    event.kind === KIND_JOB_REQUEST ||
+    event.kind === KIND_JOB_ACCEPTED ||
+    event.kind === KIND_JOB_PROGRESS ||
+    event.kind === KIND_JOB_RESULT ||
+    event.kind === KIND_JOB_CANCEL ||
+    event.kind === KIND_JOB_ERROR
   );
 }
 
@@ -113,8 +127,17 @@ export function formatTimelineMessages(
   currentPubkey: string | undefined,
   currentUserAvatarUrl: string | null,
   profiles?: UserProfileLookup,
+  members?: ChannelMember[],
+  /** Map from lowercase pubkey → persona display name for bot messages. */
+  personaLookup?: Map<string, string>,
 ): TimelineMessage[] {
   const currentPubkeyLower = currentPubkey?.toLowerCase();
+  const roleByPubkey = new Map<string, string>();
+  if (members) {
+    for (const member of members) {
+      roleByPubkey.set(member.pubkey.toLowerCase(), member.role);
+    }
+  }
   const deletedEventIds = new Set<string>();
   for (const event of events) {
     if (event.kind !== KIND_DELETION) {
@@ -284,6 +307,7 @@ export function formatTimelineMessages(
       });
     const thread = getThreadReference(event.tags);
     const edit = editsByTargetId.get(event.id);
+    const role = roleByPubkey.get(authorPubkey.toLowerCase());
     return {
       id: event.id,
       createdAt: event.created_at,
@@ -295,6 +319,11 @@ export function formatTimelineMessages(
         currentUserAvatarUrl,
         profiles,
       }),
+      role,
+      personaDisplayName:
+        role === "bot"
+          ? personaLookup?.get(authorPubkey.toLowerCase())
+          : undefined,
       time: formatTime(event.created_at),
       body: edit ? edit.content : event.content,
       parentId: thread.parentId,

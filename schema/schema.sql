@@ -39,13 +39,18 @@ CREATE TABLE channels (
     purpose         TEXT,
     purpose_set_by  BYTEA,
     purpose_set_at  TIMESTAMPTZ,
-    participant_hash BYTEA
+    participant_hash BYTEA,
+    ttl_seconds     INT,
+    ttl_deadline    TIMESTAMPTZ,
+    CONSTRAINT chk_channels_id_not_nil CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );
 
 CREATE INDEX idx_channels_type ON channels (channel_type);
 CREATE INDEX idx_channels_visibility ON channels (visibility);
 CREATE INDEX idx_channels_created_by ON channels (created_by);
 CREATE UNIQUE INDEX idx_channels_dm_hash ON channels (participant_hash);
+CREATE INDEX idx_channels_ttl_expiry ON channels (ttl_deadline)
+    WHERE ttl_seconds IS NOT NULL AND archived_at IS NULL AND deleted_at IS NULL;
 
 -- ── Channel members ───────────────────────────────────────────────────────────
 
@@ -94,6 +99,7 @@ CREATE TABLE events (
     received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     channel_id  UUID,
     deleted_at  TIMESTAMPTZ,
+    d_tag       TEXT,
     PRIMARY KEY (created_at, id)
 ) PARTITION BY RANGE (created_at);
 
@@ -120,6 +126,7 @@ CREATE INDEX idx_events_kind_created ON events (kind, created_at);
 CREATE INDEX idx_events_id ON events (id);
 CREATE INDEX idx_events_deleted ON events (deleted_at);
 CREATE INDEX idx_events_addressable ON events (kind, pubkey, channel_id, deleted_at);
+CREATE INDEX idx_events_parameterized ON events (kind, pubkey, d_tag, deleted_at) WHERE d_tag IS NOT NULL;
 
 -- ── Event mentions ────────────────────────────────────────────────────────────
 

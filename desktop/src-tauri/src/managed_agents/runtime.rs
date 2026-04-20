@@ -110,21 +110,46 @@ pub(crate) fn process_belongs_to_us(_pid: u32) -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn terminate_process(pid: u32) -> Result<(), String> {
-    // The child was spawned with process_group(0), so pid == pgid.
-    // Kill the entire process group to avoid orphaning MCP servers
-    // and agent subprocesses.
+fn signal_process_group_or_leader(pid: u32, signal: i32, action: &str) -> Result<(), String> {
     let pgid = -(pid as i32);
 
-    // Try graceful shutdown first (SIGTERM to the group).
-    if unsafe { libc::kill(pgid, libc::SIGTERM) } != 0 {
-        // ESRCH means the process is already gone — that's fine.
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ESRCH) && process_is_running(pid) {
-            return Err(format!("failed to terminate process group {pid}: {err}"));
-        }
+    if unsafe { libc::kill(pgid, signal) } == 0 {
         return Ok(());
     }
+
+    let group_err = std::io::Error::last_os_error();
+    if !process_is_running(pid) {
+        return Ok(());
+    }
+
+    // Some local agent trees can no longer be signalled as a process group
+    // (for example if the leader changed groups, or macOS returns EPERM for one
+    // descendant). Fall back to the leader PID so stop/delete can still recover.
+    if matches!(
+        group_err.raw_os_error(),
+        Some(libc::EPERM) | Some(libc::ESRCH)
+    ) {
+        if unsafe { libc::kill(pid as i32, signal) } == 0 {
+            return Ok(());
+        }
+
+        let leader_err = std::io::Error::last_os_error();
+        if leader_err.raw_os_error() == Some(libc::ESRCH) || !process_is_running(pid) {
+            return Ok(());
+        }
+
+        return Err(format!("failed to {action} process {pid}: {leader_err}"));
+    }
+
+    Err(format!(
+        "failed to {action} process group {pid}: {group_err}"
+    ))
+}
+
+#[cfg(unix)]
+pub(crate) fn terminate_process(pid: u32) -> Result<(), String> {
+    // Try graceful shutdown first (SIGTERM to the group).
+    signal_process_group_or_leader(pid, libc::SIGTERM, "terminate")?;
 
     // Wait up to 1s for graceful exit.
     for _ in 0..10 {
@@ -135,12 +160,7 @@ pub(crate) fn terminate_process(pid: u32) -> Result<(), String> {
     }
 
     // Escalate to SIGKILL on the entire group.
-    if unsafe { libc::kill(pgid, libc::SIGKILL) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ESRCH) && process_is_running(pid) {
-            return Err(format!("failed to kill process group {pid}: {err}"));
-        }
-    }
+    signal_process_group_or_leader(pid, libc::SIGKILL, "kill")?;
 
     Ok(())
 }
@@ -387,6 +407,7 @@ pub fn build_managed_agent_summary(
         parallelism: record.parallelism,
         system_prompt: record.system_prompt.clone(),
         model: record.model.clone(),
+        mcp_toolsets: record.mcp_toolsets.clone(),
         has_api_token: record.api_token.is_some(),
         backend: record.backend.clone(),
         backend_agent_id: record.backend_agent_id.clone(),
@@ -474,6 +495,9 @@ pub fn start_managed_agent_process(
     command.env("SPROUT_ACP_AGENT_COMMAND", &record.agent_command);
     command.env("SPROUT_ACP_AGENT_ARGS", agent_args.join(","));
     command.env("SPROUT_ACP_MCP_COMMAND", &resolved_mcp_command);
+    // Desktop-managed agents should favor the latest owner mention in a
+    // channel over stale in-flight work so follow-up pings don't appear to hang.
+    command.env("SPROUT_ACP_MULTIPLE_EVENT_HANDLING", "owner-interrupt");
     // Timeout configuration: always set both IDLE_TIMEOUT and the deprecated TURN_TIMEOUT
     // so older harness binaries (which only read TURN_TIMEOUT) still get a value.
     if let Some(idle) = record.idle_timeout_seconds {
@@ -492,19 +516,71 @@ pub fn start_managed_agent_process(
         .unwrap_or(super::types::DEFAULT_AGENT_MAX_TURN_DURATION_SECONDS);
     command.env("SPROUT_ACP_MAX_TURN_DURATION", max_dur.to_string());
     command.env("SPROUT_ACP_AGENTS", record.parallelism.to_string());
+    command.env("SPROUT_ACP_MULTIPLE_EVENT_HANDLING", "owner-interrupt");
+    command.env("SPROUT_ACP_DEDUP", "queue");
     command.env(
         "GOOSE_MODE",
         std::env::var("GOOSE_MODE").unwrap_or_else(|_| "auto".to_string()),
     );
-    if let Some(system_prompt) = &record.system_prompt {
-        command.env("SPROUT_ACP_SYSTEM_PROMPT", system_prompt);
+    // Pack-backed agents: pass the pack path AND the user's current edits.
+    // ACP's precedence model (CLI/env > persona > default) means env vars
+    // win over pack values. We read from PersonaRecord (which the user edits
+    // in the GUI) rather than ManagedAgentRecord (stale creation-time snapshot).
+    if let (Some(pack_path), Some(persona_name)) =
+        (&record.persona_pack_path, &record.persona_name_in_pack)
+    {
+        command.env("SPROUT_ACP_PERSONA_PACK", pack_path);
+        command.env("SPROUT_ACP_PERSONA_NAME", persona_name);
+
+        // Look up the current PersonaRecord for the user's latest edits.
+        let persona_prompt_and_model: Option<(String, Option<String>)> = record
+            .persona_id
+            .as_deref()
+            .and_then(|pid| {
+                super::load_personas(app)
+                    .ok()?
+                    .into_iter()
+                    .find(|p| p.id == pid)
+            })
+            .map(|p| (p.system_prompt, p.model));
+
+        if let Some((prompt, model)) = persona_prompt_and_model {
+            command.env("SPROUT_ACP_SYSTEM_PROMPT", &prompt);
+            if let Some(m) = &model {
+                command.env("SPROUT_ACP_MODEL", m);
+            } else {
+                command.env_remove("SPROUT_ACP_MODEL");
+            }
+        } else {
+            // Fallback: persona not found (deleted?), use agent record values.
+            if let Some(system_prompt) = &record.system_prompt {
+                command.env("SPROUT_ACP_SYSTEM_PROMPT", system_prompt);
+            } else {
+                command.env_remove("SPROUT_ACP_SYSTEM_PROMPT");
+            }
+            if let Some(model) = &record.model {
+                command.env("SPROUT_ACP_MODEL", model);
+            } else {
+                command.env_remove("SPROUT_ACP_MODEL");
+            }
+        }
     } else {
-        command.env_remove("SPROUT_ACP_SYSTEM_PROMPT");
+        // Non-pack agents: use ManagedAgentRecord values directly.
+        if let Some(system_prompt) = &record.system_prompt {
+            command.env("SPROUT_ACP_SYSTEM_PROMPT", system_prompt);
+        } else {
+            command.env_remove("SPROUT_ACP_SYSTEM_PROMPT");
+        }
+        if let Some(model) = &record.model {
+            command.env("SPROUT_ACP_MODEL", model);
+        } else {
+            command.env_remove("SPROUT_ACP_MODEL");
+        }
     }
-    if let Some(model) = &record.model {
-        command.env("SPROUT_ACP_MODEL", model);
+    if let Some(toolsets) = &record.mcp_toolsets {
+        command.env("SPROUT_TOOLSETS", toolsets);
     } else {
-        command.env_remove("SPROUT_ACP_MODEL");
+        command.env_remove("SPROUT_TOOLSETS");
     }
     command.env_remove("SPROUT_ACP_PRIVATE_KEY");
     command.env_remove("SPROUT_ACP_API_TOKEN");

@@ -9,7 +9,7 @@ use nostr::Event;
 use sqlx::{PgPool, QueryBuilder, Row};
 use uuid::Uuid;
 
-use sprout_core::kind::{event_kind_i32, is_ephemeral, KIND_AUTH};
+use sprout_core::kind::{event_kind_i32, is_ephemeral, is_parameterized_replaceable, KIND_AUTH};
 use sprout_core::StoredEvent;
 
 use crate::error::{DbError, Result};
@@ -34,6 +34,49 @@ pub struct EventQuery {
     /// Restrict to events with a `p` tag mentioning this hex pubkey.
     /// Joins against `event_mentions` table (indexed).
     pub p_tag_hex: Option<String>,
+    /// Restrict to events with this exact `d_tag` value (NIP-33).
+    /// Pushed into SQL via the `idx_events_parameterized` index.
+    pub d_tag: Option<String>,
+    /// Composite keyset cursor: exclude events at or "after" this (created_at, id) pair.
+    /// Used with `until` for stable pagination: events where
+    /// `created_at < until OR (created_at = until AND id > before_id)`.
+    /// When set, `until` must also be set.
+    pub before_id: Option<Vec<u8>>,
+    /// When true, restricts results to global events (`channel_id IS NULL`).
+    /// Use for endpoints that serve non-channel data (e.g. kind:1 notes) to
+    /// defensively prevent leaking channel-scoped events if the ingest
+    /// invariant (`is_global_only_kind`) ever changes.
+    /// Mutually exclusive with `channel_id`.
+    pub global_only: bool,
+}
+
+/// Maximum length for a `d_tag` value (bytes). NIP-33 d-tags are short identifiers;
+/// anything beyond this is either a bug or abuse.
+pub const D_TAG_MAX_LEN: usize = 1024;
+
+/// Extract the `d_tag` value for storage.
+///
+/// For NIP-33 parameterized replaceable events (kind 30000–39999): returns the first
+/// `d` tag's value, or `""` if no `d` tag is present (per NIP-33 spec).
+/// For all other events: returns `None` (column stays NULL).
+pub fn extract_d_tag(event: &Event) -> Option<String> {
+    let kind_u32 = event.kind.as_u16() as u32;
+    if !is_parameterized_replaceable(kind_u32) {
+        return None;
+    }
+    let val = event
+        .tags
+        .iter()
+        .find_map(|tag| {
+            let parts = tag.as_slice();
+            if parts.len() >= 2 && parts[0] == "d" {
+                Some(parts[1].to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default(); // Missing d tag → empty string per NIP-33
+    Some(val)
 }
 
 /// Insert a Nostr event. Rejects AUTH and ephemeral kinds.
@@ -64,10 +107,11 @@ pub async fn insert_event(
     let created_at = DateTime::from_timestamp(created_at_secs, 0)
         .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
     let received_at = Utc::now();
+    let d_tag = extract_d_tag(event);
     let result = sqlx::query(
         r#"
-        INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         ON CONFLICT DO NOTHING
         "#,
     )
@@ -80,6 +124,7 @@ pub async fn insert_event(
     .bind(sig_bytes.as_slice())
     .bind(received_at)
     .bind(channel_id)
+    .bind(d_tag.as_deref())
     .execute(pool)
     .await?;
 
@@ -96,6 +141,20 @@ pub async fn insert_event(
 /// Uses `QueryBuilder` for dynamic filter composition — avoids string concatenation
 /// while keeping all user values in bind parameters.
 pub async fn query_events(pool: &PgPool, q: &EventQuery) -> Result<Vec<StoredEvent>> {
+    // Composite cursor requires both halves.
+    if q.before_id.is_some() && q.until.is_none() {
+        return Err(DbError::InvalidData(
+            "before_id requires until to be set".to_string(),
+        ));
+    }
+
+    // global_only and channel_id are mutually exclusive.
+    if q.global_only && q.channel_id.is_some() {
+        return Err(DbError::InvalidData(
+            "global_only and channel_id are mutually exclusive".to_string(),
+        ));
+    }
+
     // kinds:[] means "match no kinds" — return empty immediately.
     if q.kinds.as_deref().is_some_and(|k| k.is_empty()) {
         return Ok(vec![]);
@@ -128,6 +187,8 @@ pub async fn query_events(pool: &PgPool, q: &EventQuery) -> Result<Vec<StoredEve
     if let Some(ch) = q.channel_id {
         qb.push(format!(" AND {col_prefix}channel_id = "))
             .push_bind(ch);
+    } else if q.global_only {
+        qb.push(format!(" AND {col_prefix}channel_id IS NULL"));
     }
 
     if let Some(ks) = q.kinds.as_deref().filter(|k| !k.is_empty()) {
@@ -148,12 +209,38 @@ pub async fn query_events(pool: &PgPool, q: &EventQuery) -> Result<Vec<StoredEve
             .push_bind(s);
     }
     if let Some(u) = q.until {
-        qb.push(format!(" AND {col_prefix}created_at <= "))
-            .push_bind(u);
+        if let Some(ref bid) = q.before_id {
+            // Composite keyset cursor for stable pagination.
+            // With ORDER BY created_at DESC, id ASC, "next page" means:
+            //   created_at < cursor_ts OR (created_at = cursor_ts AND id > cursor_id)
+            qb.push(format!(" AND ({col_prefix}created_at < "));
+            qb.push_bind(u);
+            qb.push(format!(" OR ({col_prefix}created_at = "));
+            qb.push_bind(u);
+            qb.push(format!(" AND {col_prefix}id > "));
+            qb.push_bind(bid.clone());
+            qb.push("))");
+        } else {
+            qb.push(format!(" AND {col_prefix}created_at <= "))
+                .push_bind(u);
+        }
     }
 
-    qb.push(format!(" ORDER BY {col_prefix}created_at DESC LIMIT "))
-        .push_bind(limit_val);
+    if let Some(ref d) = q.d_tag {
+        qb.push(format!(" AND {col_prefix}d_tag = "))
+            .push_bind(d.clone());
+    }
+
+    // Composite ordering for deterministic pagination across ALL callers of
+    // query_events (WebSocket REQ, REST endpoints, canvas, notes, etc.).
+    // The `id ASC` tiebreaker ensures stable results when events share the
+    // same second.  No existing index covers this trailing column — Postgres
+    // sorts in memory, which is fine at current scale.  If query performance
+    // degrades, add a composite index like `(pubkey, kind, created_at DESC, id ASC)`.
+    qb.push(format!(
+        " ORDER BY {col_prefix}created_at DESC, {col_prefix}id ASC LIMIT "
+    ));
+    qb.push_bind(limit_val);
     qb.push(" OFFSET ").push_bind(offset_val);
 
     let rows = qb.build().fetch_all(pool).await?;
@@ -347,6 +434,35 @@ pub async fn get_event_by_id(pool: &PgPool, id_bytes: &[u8]) -> Result<Option<St
     }
 }
 
+/// Fetches the latest global (non-channel, `channel_id IS NULL`) replaceable event
+/// for a (kind, pubkey) pair.
+///
+/// Uses canonical NIP-16 ordering: `created_at DESC, id ASC LIMIT 1`.
+/// This matches the write path's tie-breaking logic and handles historical
+/// duplicate survivors where multiple live rows share the same timestamp.
+pub async fn get_latest_global_replaceable(
+    pool: &PgPool,
+    kind: i32,
+    pubkey_bytes: &[u8],
+) -> Result<Option<StoredEvent>> {
+    let row = sqlx::query(
+        "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
+         FROM events \
+         WHERE kind = $1 AND pubkey = $2 AND channel_id IS NULL AND deleted_at IS NULL \
+         ORDER BY created_at DESC, id ASC \
+         LIMIT 1",
+    )
+    .bind(kind)
+    .bind(pubkey_bytes)
+    .fetch_optional(pool)
+    .await?;
+
+    match row {
+        Some(r) => row_to_stored_event(r),
+        None => Ok(None),
+    }
+}
+
 /// Fetches a single event by its raw 32-byte ID, **including soft-deleted rows**.
 ///
 /// Most callers should use [`get_event_by_id`] instead. This variant is needed
@@ -457,13 +573,14 @@ pub async fn insert_event_with_thread_metadata(
     let created_at = DateTime::from_timestamp(created_at_secs, 0)
         .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
     let received_at = Utc::now();
+    let d_tag = extract_d_tag(event);
     let mut tx = pool.begin().await?;
 
     // ── Insert event ──────────────────────────────────────────────────────────
     let result = sqlx::query(
         r#"
-        INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         ON CONFLICT DO NOTHING
         "#,
     )
@@ -476,6 +593,7 @@ pub async fn insert_event_with_thread_metadata(
     .bind(sig_bytes.as_slice())
     .bind(received_at)
     .bind(channel_id)
+    .bind(d_tag.as_deref())
     .execute(&mut *tx)
     .await?;
 
@@ -593,4 +711,108 @@ pub async fn insert_event_with_thread_metadata(
         StoredEvent::with_received_at(event.clone(), received_at, channel_id, true),
         was_inserted,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    fn make_event_with_kind_and_tags(kind: u16, tags: Vec<Tag>) -> nostr::Event {
+        let keys = Keys::generate();
+        EventBuilder::new(Kind::Custom(kind), "test", tags)
+            .sign_with_keys(&keys)
+            .expect("sign")
+    }
+
+    #[test]
+    fn extract_d_tag_from_nip33_event() {
+        let event = make_event_with_kind_and_tags(
+            30023,
+            vec![Tag::parse(&["d", "my-article-slug"]).unwrap()],
+        );
+        assert_eq!(extract_d_tag(&event), Some("my-article-slug".to_string()));
+    }
+
+    #[test]
+    fn extract_d_tag_first_d_wins() {
+        let event = make_event_with_kind_and_tags(
+            30023,
+            vec![
+                Tag::parse(&["d", "first"]).unwrap(),
+                Tag::parse(&["d", "second"]).unwrap(),
+            ],
+        );
+        assert_eq!(extract_d_tag(&event), Some("first".to_string()));
+    }
+
+    #[test]
+    fn extract_d_tag_missing_becomes_empty_string() {
+        // NIP-33: "if there is no d tag, the d tag is considered to be ''"
+        let event =
+            make_event_with_kind_and_tags(30023, vec![Tag::parse(&["p", "abc123"]).unwrap()]);
+        assert_eq!(extract_d_tag(&event), Some(String::new()));
+    }
+
+    #[test]
+    fn extract_d_tag_empty_value_preserved() {
+        let event = make_event_with_kind_and_tags(30023, vec![Tag::parse(&["d", ""]).unwrap()]);
+        assert_eq!(extract_d_tag(&event), Some(String::new()));
+    }
+
+    #[test]
+    fn extract_d_tag_non_nip33_returns_none() {
+        // kind:1 (text note) — not parameterized replaceable
+        let event = make_event_with_kind_and_tags(
+            1,
+            vec![Tag::parse(&["d", "should-be-ignored"]).unwrap()],
+        );
+        assert_eq!(extract_d_tag(&event), None);
+    }
+
+    #[test]
+    fn extract_d_tag_nip29_group_metadata() {
+        // kind:39000 is in the 30000–39999 range — d_tag should be extracted
+        let event =
+            make_event_with_kind_and_tags(39000, vec![Tag::parse(&["d", "group-id"]).unwrap()]);
+        assert_eq!(extract_d_tag(&event), Some("group-id".to_string()));
+    }
+
+    #[test]
+    fn extract_d_tag_boundary_kinds() {
+        // kind:29999 — just below range
+        let below = make_event_with_kind_and_tags(29999, vec![Tag::parse(&["d", "val"]).unwrap()]);
+        assert_eq!(extract_d_tag(&below), None);
+
+        // kind:30000 — lower bound
+        let lower = make_event_with_kind_and_tags(30000, vec![Tag::parse(&["d", "val"]).unwrap()]);
+        assert_eq!(extract_d_tag(&lower), Some("val".to_string()));
+
+        // kind:39999 — upper bound
+        let upper = make_event_with_kind_and_tags(39999, vec![Tag::parse(&["d", "val"]).unwrap()]);
+        assert_eq!(extract_d_tag(&upper), Some("val".to_string()));
+
+        // kind:40000 — just above range
+        let above = make_event_with_kind_and_tags(40000, vec![Tag::parse(&["d", "val"]).unwrap()]);
+        assert_eq!(extract_d_tag(&above), None);
+    }
+
+    #[test]
+    fn extract_d_tag_single_element_d_tag_ignored() {
+        // A d tag with only one element (no value) should not match — parts.len() < 2
+        let event = make_event_with_kind_and_tags(30023, vec![Tag::parse(&["d"]).unwrap()]);
+        // No d tag with a value → empty string per NIP-33
+        assert_eq!(extract_d_tag(&event), Some(String::new()));
+    }
+
+    #[test]
+    fn extract_d_tag_preserves_full_value() {
+        // extract_d_tag returns the full value — length enforcement is at the ingest layer.
+        let long_val = "x".repeat(2048);
+        let event =
+            make_event_with_kind_and_tags(30023, vec![Tag::parse(&["d", &long_val]).unwrap()]);
+        let result = extract_d_tag(&event).unwrap();
+        assert_eq!(result.len(), 2048);
+        assert_eq!(result, long_val);
+    }
 }

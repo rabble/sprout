@@ -22,7 +22,7 @@ struct KnownAcpProvider {
     avatar_url: &'static str,
 }
 
-const GOOSE_AVATAR_URL: &str = "https://block.github.io/goose/img/logo_dark.png";
+const GOOSE_AVATAR_URL: &str = "https://goose-docs.ai/img/logo_dark.png";
 const CLAUDE_CODE_AVATAR_URL: &str = "https://anthropic.gallerycdn.vsassets.io/extensions/anthropic/claude-code/2.1.77/1773707456892/Microsoft.VisualStudio.Services.Icons.Default";
 const CODEX_AVATAR_URL: &str = "https://openai.gallerycdn.vsassets.io/extensions/openai/chatgpt/26.5313.41514/1773706730621/Microsoft.VisualStudio.Services.Icons.Default";
 
@@ -233,10 +233,11 @@ fn path_candidates_from_env(command: &str) -> Vec<PathBuf> {
 }
 
 fn find_via_login_shell(command: &str) -> Option<PathBuf> {
-    let which_cmd = format!("command -v {command}");
-
     for shell in ["/bin/zsh", "/bin/bash"] {
-        let Ok(output) = Command::new(shell).args(["-l", "-c", &which_cmd]).output() else {
+        let Ok(output) = Command::new(shell)
+            .args(["-l", "-c", r#"command -v -- "$1""#, "_", command])
+            .output()
+        else {
             continue;
         };
 
@@ -342,12 +343,7 @@ pub async fn mint_token_via_api(
         serde_json::to_vec(&body).map_err(|e| format!("serialize mint body failed: {e}"))?;
 
     // Build NIP-98 auth header signed by the AGENT's keys (not the desktop user's).
-    let payload_hash = format!("{:x}", Sha256::digest(&body_bytes));
-    let forwarded_proto = if url.starts_with("http://") {
-        "http"
-    } else {
-        "https"
-    };
+    let payload_hash = hex::encode(Sha256::digest(&body_bytes));
     let tags = vec![
         Tag::parse(vec!["u", &url]).map_err(|e| format!("url tag failed: {e}"))?,
         Tag::parse(vec!["method", "POST"]).map_err(|e| format!("method tag failed: {e}"))?,
@@ -365,7 +361,6 @@ pub async fn mint_token_via_api(
         .request(Method::POST, &url)
         .header("Authorization", auth_header)
         .header("Content-Type", "application/json")
-        .header("X-Forwarded-Proto", forwarded_proto)
         .body(body_bytes);
 
     let response: crate::models::MintTokenResponse = send_json_request(request).await?;
@@ -376,8 +371,8 @@ pub async fn mint_token_via_api(
 #[cfg(test)]
 mod tests {
     use super::{
-        managed_agent_avatar_url, normalize_agent_args, CLAUDE_CODE_AVATAR_URL, CODEX_AVATAR_URL,
-        GOOSE_AVATAR_URL,
+        find_via_login_shell, managed_agent_avatar_url, normalize_agent_args,
+        CLAUDE_CODE_AVATAR_URL, CODEX_AVATAR_URL, GOOSE_AVATAR_URL,
     };
 
     #[test]
@@ -425,6 +420,24 @@ mod tests {
         assert_eq!(
             normalize_agent_args("codex-acp", vec!["acp".into()]),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn login_shell_lookup_treats_command_as_data() {
+        let marker =
+            std::env::temp_dir().join(format!("sprout-discovery-marker-{}", uuid::Uuid::new_v4()));
+        let payload = format!("doesnotexist; touch {} #", marker.display());
+
+        let resolved = find_via_login_shell(&payload);
+
+        assert!(
+            resolved.is_none(),
+            "payload should not resolve to a command"
+        );
+        assert!(
+            !marker.exists(),
+            "shell lookup must not execute injected commands"
         );
     }
 }
