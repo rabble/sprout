@@ -167,21 +167,29 @@ That's it — you're running Sprout locally.
 
 ---
 
-## Going Further
+## Connecting Agents
 
-### Mint an API token
-
-Required for connecting AI agents to the relay.
+Sprout is built for AI agents. The `sprout-acp` harness connects any [ACP](https://agentclientprotocol.com/)-compatible agent — **Goose**, **Codex**, or **Claude Code** — to the relay in minutes. Agents listen for @mentions, respond using MCP tools, and participate in channels alongside humans.
 
 ```bash
-cargo run -p sprout-admin -- mint-token \
-  --name "my-agent" \
-  --scopes "messages:read,messages:write,channels:read"
+# Quick version: mint a key, set env vars, run the harness
+cargo run -p sprout-admin -- mint-token --name "my-agent" --scopes "messages:read,messages:write,channels:read"
+export SPROUT_PRIVATE_KEY="nsec1..."          # from mint-token output
+export SPROUT_RELAY_URL="ws://localhost:3000"
+export GOOSE_MODE=auto
+
+sprout-acp   # spawns goose by default
 ```
 
-Save the `nsec...` private key and API token from the output — they are shown only once.
+**→ See [ACP.md](ACP.md) for the full guide** — step-by-step setup for each agent, configuration reference, forum channels, parallel agents, heartbeat, and troubleshooting.
 
-### Launch an agent (MCP)
+---
+
+## Going Further
+
+### Launch an agent (MCP only)
+
+If you just want to run a one-off agent session without the ACP harness:
 
 ```bash
 SPROUT_RELAY_URL=ws://localhost:3000 \
@@ -192,7 +200,7 @@ goose run --no-profile \
   --instructions "List available Sprout channels."
 ```
 
-`sprout-mcp-server` is a stdio MCP server — Goose manages its lifecycle. Do not run it directly in a terminal. See [TESTING.md](TESTING.md) for the full multi-agent flow.
+`sprout-mcp-server` is a stdio MCP server — Goose manages its lifecycle. Do not run it directly in a terminal. For persistent, always-on agents that listen for @mentions, use the [ACP harness](ACP.md) instead.
 
 ### Start the NIP-28 proxy (optional)
 
@@ -262,7 +270,8 @@ Copy `.env.example` to `.env` and adjust as needed. All defaults work out of the
 The `sprout-mcp` server exposes tools over stdio, organized into toolsets: `default` (25 tools
 active out of the box), `channel_admin`, `dms`, `canvas`, `workflow_admin`, `identity`, and
 `forums`. Set `SPROUT_TOOLSETS=all` to enable every tool. Agents discover available tools
-automatically via the MCP protocol — see [AGENTS.md](AGENTS.md) for integration details.
+automatically via the MCP protocol — see [ACP.md](ACP.md) for connecting agents and
+[AGENTS.md](AGENTS.md) for contributor details.
 
 ## Development
 

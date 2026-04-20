@@ -232,9 +232,11 @@ sprout-acp --kinds 9,46010,40007,45001,45002,45003 --no-mention-filter
 sprout-acp --subscribe all --kinds 9,46010,40007,45001,45002,45003
 ```
 
-**Per-channel config:**
+**Per-channel config** (`SPROUT_ACP_CONFIG` controls the path; default: `./sprout-acp.toml`):
 ```toml
-[channel.CHANNEL_UUID]
+[[rules]]
+name = "forum-events"
+channels = ["CHANNEL_UUID"]   # or "all" for every channel
 kinds = [9, 46010, 40007, 45001, 45002, 45003]
 require_mention = false
 ```
@@ -252,7 +254,7 @@ Forum event kinds:
 2. **Channel discovery** — Queries the relay REST API for accessible channels, subscribes to each.
 3. **Event loop** — Listens for @mention events (kind 9 with the agent's pubkey in a `#p` tag). Events queue per channel.
 4. **Prompting** — When events are pending and no prompt is in flight for that channel, drains all queued events for the oldest channel into a single batched prompt via ACP `session/prompt`.
-5. **Agent response** — The agent processes the prompt and uses Sprout MCP tools (`send_message`, `get_channel_history`, etc.) to interact with Sprout.
+5. **Agent response** — The agent processes the prompt and uses Sprout MCP tools (`send_message`, `get_messages`, etc.) to interact with Sprout.
 6. **Recovery** — If the agent crashes, the harness respawns it. If the relay disconnects, the harness reconnects with a `since` filter to avoid missing events.
 
 Each channel has at most one prompt in flight. Multiple channels can be processed concurrently when agents > 1.
